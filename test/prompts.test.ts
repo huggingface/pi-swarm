@@ -168,6 +168,18 @@ describe("board rules", () => {
 		expect(r3.wake?.sort()).toEqual(["worker-1", "worker-2"]);
 		expect(t.unreadFor("worker-1")).toEqual([r2.seq, r3.seq]);
 
+		// A reply to a reply still wakes the whole thread, including a branch it is not on.
+		const n = mk(["mention", "thread"]);
+		const root2 = n.postSync("worker-1", { text: "root" });
+		n.postSync("verifier", { text: "branch A", ref: root2.seq });
+		const b = n.postSync("worker-2", { text: "branch B", ref: root2.seq });
+		const nested = n.postSync("coordinator", { text: "reply to B", ref: b.seq });
+		expect(nested.wake?.sort()).toEqual(["verifier", "worker-1", "worker-2"]);
+		expect(n.threadRoot(nested.seq)).toBe(root2.seq);
+		n.postSync("verifier", { text: "unrelated" });
+		const deep = n.postSync("worker-1", { text: "reply to the nested reply", ref: nested.seq });
+		expect(deep.wake?.sort()).toEqual(["coordinator", "verifier", "worker-2"]);
+
 		const c = mk(["channel"]);
 		const all = c.postSync("worker-1", { text: "landed wc at abc123" });
 		expect(all.to).toEqual([]);

@@ -69,14 +69,23 @@ export class LocalBoard implements BoardBackend {
 		const ids = new Set(entry.to);
 		if (this.rules.wake.includes("channel")) for (const id of this.roster) ids.add(id);
 		if (this.rules.wake.includes("thread") && entry.ref) {
-			const root = this.entries.find((e) => e.seq === entry.ref);
-			const thread = this.entries.filter(
-				(e) => e.seq === entry.ref || e.ref === entry.ref || (root?.ref && e.seq === root.ref),
-			);
-			for (const e of thread) if (this.roster.includes(e.from)) ids.add(e.from);
+			const root = this.threadRoot(entry.ref);
+			for (const e of this.entries) if (this.threadRoot(e.seq) === root) ids.add(e.from);
 		}
 		ids.delete(entry.from);
 		return [...ids].filter((id) => this.roster.includes(id) && (id !== "monitor" || entry.to.includes(id)));
+	}
+
+	/** The first post of the thread `seq` belongs to, following `ref` links up (a reply to a reply included). */
+	threadRoot(seq: number): number {
+		const seen = new Set<number>();
+		let cur = seq;
+		for (;;) {
+			const ref = this.entries.find((e) => e.seq === cur)?.ref;
+			if (!ref || seen.has(ref)) return cur;
+			seen.add(cur);
+			cur = ref;
+		}
 	}
 
 	/**
