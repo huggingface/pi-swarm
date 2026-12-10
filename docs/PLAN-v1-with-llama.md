@@ -89,7 +89,7 @@ Estimates are engineering time for one developer.
 | **M2 · Llama slots** | Add loaded-model checks, plan fit, slot bindings and idle-safe telemetry. | A Mac smoke test confirms fixed-slot reuse, busy-slot queuing, plan rejection and cold wake. | 2–4 days |
 | **Later · A second board client** | Consider a local MCP adapter, a standard way for another client to call the board tools. | A second client can read and post through the same single writer. | 2–4 days for board tools only |
 
-Out of scope for this plan are Pi core changes, msgboard or remote boards, mixed models, slot reservations or resizing, automatic model loading or eviction, a replay graph, and Llama Chat or Llama-macOS UI work.
+Out of scope for this plan are Pi core changes, remote boards, mixed models, slot reservations or resizing, automatic model loading or eviction, a replay graph, and Llama Chat or Llama-macOS UI work.
 
 ## Risks and tests
 

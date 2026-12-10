@@ -109,3 +109,7 @@ Source layout:
 - `src/board/`: the board store, @mention parsing and the socket.
 - `src/ui/`: the screens, as pure functions of a `SwarmSnapshot`. They read it through `src/source.ts` from the controller or the fixtures in `src/fixtures/`.
 - `src/policy.ts`: the settings above.
+
+## License
+
+Apache-2.0: see [LICENSE](LICENSE).
