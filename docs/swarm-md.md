@@ -7,8 +7,10 @@ SWARM.md is the prompt layer of a swarm. Its sections make up each member's prom
 A project overrides the default the way it adds an AGENTS.md:
 
 1. `$PI_SWARM_MD`: one or more files separated by `:`, laid over each other in order (a benchmark harness can use it for A/B runs);
-2. otherwise `.pi/SWARM.md`;
+2. otherwise `.pi/SWARM.md` at the repository root;
 3. otherwise `SWARM.md` at the repository root.
+
+The repository root is found from where `/swarm` runs, so a subdirectory uses the same files. Outside git, both are looked up in the current directory.
 
 The project's file is laid over the bundled one section by section. A section it leaves out keeps the default, and a section it leaves empty is switched off. `results.json` and `plan.json` record the files used and a hash of their text.
 

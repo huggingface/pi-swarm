@@ -3,7 +3,7 @@
 // Format and lookup order: docs/swarm-md.md.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MemberRole } from "./types.ts";
 
@@ -109,11 +109,23 @@ function checkPlaceholders(body: string, where: string): void {
 	}
 }
 
-/** The SWARM.md files laid over the bundled one: $PI_SWARM_MD, else .pi/SWARM.md, else SWARM.md. */
+/** The repository root above `cwd` (the nearest directory with `.git`), or `cwd` outside git. */
+export function projectRoot(cwd: string): string {
+	for (let d = resolve(cwd); ; d = dirname(d)) {
+		if (existsSync(join(d, ".git"))) return d;
+		if (dirname(d) === d) return resolve(cwd);
+	}
+}
+
+/**
+ * The SWARM.md files laid over the bundled one: $PI_SWARM_MD, else the repository root's
+ * .pi/SWARM.md, else its SWARM.md. Outside git, the same files in `cwd`.
+ */
 export function projectSwarmMd(cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
 	const fromEnv = env[SWARM_MD_ENV];
 	if (fromEnv) return fromEnv.split(delimiter).filter(Boolean);
-	const found = [join(cwd, ".pi", "SWARM.md"), join(cwd, "SWARM.md")].find((f) => existsSync(f));
+	const root = projectRoot(cwd);
+	const found = [join(root, ".pi", "SWARM.md"), join(root, "SWARM.md")].find((f) => existsSync(f));
 	return found ? [found] : [];
 }
 

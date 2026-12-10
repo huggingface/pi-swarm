@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +76,24 @@ describe("SWARM.md", () => {
 		});
 		// The snippet the project left out stays the bundled one.
 		expect(p.tools.swarm_wait?.snippet).toBe("Park until you are mentioned on the swarm board");
+	});
+
+	it("finds the repository root's SWARM.md and .pi/SWARM.md from a subdirectory", () => {
+		const root = dir();
+		execFileSync("git", ["init", "-q", root]);
+		mkdirSync(join(root, "src", "deep"), { recursive: true });
+		writeFileSync(join(root, "SWARM.md"), "## wake\n\nroot file\n");
+		expect(loadPrompts(join(root, "src", "deep"), {}).sections.wake).toBe("root file");
+		mkdirSync(join(root, ".pi"));
+		writeFileSync(join(root, ".pi", "SWARM.md"), "## wake\n\nroot .pi file\n");
+		expect(loadPrompts(join(root, "src"), {}).sections.wake).toBe("root .pi file");
+		// A file in the subdirectory is not the project's.
+		writeFileSync(join(root, "src", "SWARM.md"), "## wake\n\nsubdir\n");
+		expect(loadPrompts(join(root, "src"), {}).sections.wake).toBe("root .pi file");
+		// $PI_SWARM_MD still wins.
+		const v = join(dir(), "V.md");
+		writeFileSync(v, "## wake\n\nvariant\n");
+		expect(loadPrompts(join(root, "src"), { PI_SWARM_MD: v }).sections.wake).toBe("variant");
 	});
 
 	it("prefers $PI_SWARM_MD over the project's files, for A/B runs", () => {
