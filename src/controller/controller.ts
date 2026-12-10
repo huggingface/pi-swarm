@@ -67,6 +67,9 @@ interface Member {
 	lastPost?: number;
 	lastPostAt?: number;
 	recent: string[];
+	/** Board read cursor when the current turn started, to tell a productive turn from a failed one. */
+	cursorAtTurn: number;
+	lastError?: string;
 }
 
 export interface RunResults {
@@ -275,6 +278,7 @@ export class SwarmController implements SwarmSource {
 					failedCalls: [],
 					lastProgressAt: this.clock(),
 					recent: [],
+					cursorAtTurn: 0,
 				};
 				this.members.set(pm.id, m);
 				spawned.push(m);
@@ -498,6 +502,8 @@ export class SwarmController implements SwarmSource {
 		m.state = "working";
 		m.activity = "woken";
 		m.lastProgressAt = this.clock();
+		m.cursorAtTurn = this.board.cursors.get(m.plan.id) ?? 0;
+		m.lastError = undefined;
 		this.emit();
 		try {
 			const r = await m.child!.prompt(this.wakeMessage(m), false);
@@ -534,7 +540,12 @@ export class SwarmController implements SwarmSource {
 			case "tool_execution_start_args":
 				break;
 			case "message_end": {
-				const msg = e.message as { role?: string; content?: unknown } | undefined;
+				const msg = e.message as
+					| { role?: string; content?: unknown; stopReason?: string; errorMessage?: string }
+					| undefined;
+				if (msg?.role === "assistant" && msg.stopReason === "error") {
+					m.lastError = msg.errorMessage ?? "model error";
+				}
 				if (msg?.role === "assistant" && Array.isArray(msg.content)) {
 					const text = msg.content
 						.filter((c: { type?: string }) => c.type === "text")
@@ -570,9 +581,15 @@ export class SwarmController implements SwarmSource {
 		} catch {
 			// The child may be exiting; keep the last numbers.
 		}
+		if (m.lastError) {
+			m.activity = `error: ${m.lastError.split("\n")[0]!.slice(0, 80)}`;
+			m.toolErrors++;
+		}
 		this.writeMembers();
-		// A post that raced with parking still gets its wake.
-		if (!m.stopping && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
+		// A post that raced with parking still gets its wake, but only after a turn that read the
+		// board: a turn that failed before reading is left to the monitor's slower retry.
+		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
+		if (!m.stopping && progressed && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
 		this.pump();
 		this.emit();
 	}
