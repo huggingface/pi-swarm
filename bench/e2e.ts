@@ -23,6 +23,8 @@ const out = join(opt.out ?? "bench/results", label(provider, modelId));
 const timeoutMs = Number(opt.timeout ?? 45) * 60_000;
 const python = opt.python ?? "python3";
 const outFile = join(out, "e2e.json");
+// Self-hosted runs pay for the GPU, not tokens: --usd-per-hour prices the run by wall time.
+const usdPerHour = Number(opt["usd-per-hour"] ?? 0);
 loadModel(provider, modelId); // fail early when models.json lacks the pin
 
 const GOAL =
@@ -201,6 +203,7 @@ const bench = {
 	posts: board.length,
 	wallMs: Date.now() - t0,
 	costUsd: res?.totals?.costUsd ?? 0,
+	...(usdPerHour ? { gpuCostUsd: ((Date.now() - t0) / 3_600_000) * usdPerHour } : {}),
 	tokens: res?.totals ?? {},
 	members: res?.members ?? {},
 	repo,

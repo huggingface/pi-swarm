@@ -95,7 +95,9 @@ export const median = (xs: number[]): number => {
 	return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 };
 
+/** The harness commit: PI_SWARM_COMMIT when the code was exported without .git (HF Jobs). */
 export const commitOf = (): string => {
+	if (process.env.PI_SWARM_COMMIT) return process.env.PI_SWARM_COMMIT;
 	try {
 		return execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT }).toString().trim();
 	} catch {

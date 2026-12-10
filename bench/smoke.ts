@@ -36,6 +36,8 @@ const out = join(opt.out ?? "bench/results", label(provider, modelId));
 const phaseMs = Number(opt["phase-timeout"] ?? 240) * 1000;
 const quietMs = Number(opt["quiet-ms"] ?? 15_000);
 const model = loadModel(provider, modelId);
+// Self-hosted runs pay for the GPU, not tokens: --usd-per-hour prices each trial by wall time.
+const usdPerHour = Number(opt["usd-per-hour"] ?? 0);
 
 interface Turn {
 	tools: string[];
@@ -212,6 +214,7 @@ async function trial(n: number): Promise<Record<string, unknown>> {
 		toolErrors: rec.toolErrors,
 		transportErrors: rec.transport,
 		costUsd: results?.totals.costUsd ?? 0,
+		...(usdPerHour ? { gpuCostUsd: ((Date.now() - t0) / 3_600_000) * usdPerHour } : {}),
 		usage: results?.members,
 		runDir: c.runDir,
 	};
@@ -248,6 +251,7 @@ const agg = {
 	malformedOrMissing: pick("malformed").reduce((a, b) => a + b, 0) + pick("missingWait").reduce((a, b) => a + b, 0),
 	medianWallS: Math.round(median(pick("wallMs")) / 1000),
 	costUsd: pick("costUsd").reduce((a, b) => a + b, 0),
+	...(usdPerHour ? { gpuCostUsd: pick("gpuCostUsd").reduce((a, b) => a + (b ?? 0), 0), usdPerHour } : {}),
 };
 writeJson(join(out, "summary.json"), agg);
 console.log(
