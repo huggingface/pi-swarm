@@ -4,7 +4,7 @@ A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task
 
 The design is in [docs/PLAN.md](docs/PLAN.md).
 
-> **Status: M1 hosted swarm.** `/swarm <goal>` plans with your session's model, and Start spawns one Pi child per worker and verifier on the same model and provider pin. The Qwen3.8-27B provider campaign is next.
+> **Status: M1 hosted swarm.** `/swarm <goal>` plans with your session's model, and Start spawns one Pi child per worker and verifier on the same model and provider pin. The Qwen3.8-27B campaign harness (HF Inference Providers and llama.cpp) is in [docs/campaign.md](docs/campaign.md).
 
 ![The running tray above the editor](docs/screens/7b-running.png)
 
