@@ -6,22 +6,39 @@ import { describe, expect, it } from "vitest";
 import swarmExtension from "../src/index.ts";
 import { plainTheme } from "../src/ui/plain.ts";
 
+interface Message {
+	customType: string;
+	content: string;
+	details?: unknown;
+}
+type Renderer = (m: Message, o: { expanded: boolean }, t: unknown) => { render(width: number): string[] } | undefined;
+
+// Renders a sent message the way Pi would, through the extension's registered renderer.
+function renderMessage(f: ReturnType<typeof fakePi>, m: Message, width = 120): string[] {
+	const theme = { ...plainTheme, bg: (_c: string, s: string) => s };
+	return f.renderFns.get(m.customType)?.(m, { expanded: false }, theme)?.render(width) ?? [];
+}
+
 // A recording stand-in for Pi's ExtensionAPI and context: enough to drive commands.
 function fakePi() {
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const shortcuts = new Map<string, unknown>();
 	const renderers = new Set<string>();
+	const renderFns = new Map<string, Renderer>();
 	const handlers = new Map<string, (e: unknown, ctx: unknown) => void>();
-	const messages: { customType: string; content: string }[] = [];
+	const messages: Message[] = [];
 	const entries: string[] = [];
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
 			commands.set(name, opts),
 		registerShortcut: (key: string, opts: unknown) => shortcuts.set(key, opts),
-		registerMessageRenderer: (type: string) => renderers.add(type),
+		registerMessageRenderer: (type: string, fn: Renderer) => {
+			renderers.add(type);
+			renderFns.set(type, fn);
+		},
 		registerEntryRenderer: (type: string) => renderers.add(type),
-		sendMessage: (m: { customType: string; content: string }) => messages.push(m),
+		sendMessage: (m: Message) => messages.push(m),
 		appendEntry: (type: string) => entries.push(type),
 	};
 	const widgets = new Map<string, unknown>();
@@ -50,6 +67,7 @@ function fakePi() {
 		commands,
 		shortcuts,
 		renderers,
+		renderFns,
 		handlers,
 		messages,
 		entries,
@@ -83,6 +101,27 @@ describe("extension wiring", () => {
 		expect(f.widgets.get("swarm-tray")).toBeTypeOf("function");
 		expect(f.status.get("swarm")).toContain("gguf-peek");
 		expect(f.messages.at(-1)?.content).toContain("Started gguf-peek");
+	});
+
+	it("a second plan opens pending and expanded; the first card stays started", async () => {
+		const f = fakePi();
+		swarmExtension(f.pi as never);
+		f.handlers.get("session_start")?.({}, f.ctx);
+		await f.commands.get("swarm")?.handler("First goal", f.ctx);
+		let secondCard: string[] = [];
+		f.answer((c) => {
+			// Render the new card while its confirmation is still open.
+			secondCard = renderMessage(f, f.messages.at(-1)!);
+			return c.at(-1);
+		});
+		await f.commands.get("swarm")?.handler("Second goal", f.ctx);
+		const plans = f.messages.filter((m) => m.customType === "swarm-plan");
+		expect(plans).toHaveLength(2);
+		expect(secondCard.join("\n")).toContain("Second goal");
+		expect(secondCard.join("\n")).not.toContain("ctrl+o to expand");
+		const first = renderMessage(f, plans[0]!).filter((l) => l.trim());
+		expect(first).toHaveLength(1);
+		expect(first[0]).toContain("ctrl+o to expand");
 	});
 
 	it("Cancel leaves nothing running", async () => {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 // Pi /swarm extension: coordinator-side entry point.
 // M0 drives every screen from fixtures; the controller (M1) plugs in behind SwarmSource.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
@@ -35,12 +36,14 @@ export function kitFor(theme: Theme): RenderKit {
 
 interface PlanDetails {
 	plan: SwarmPlan;
+	/** Identifies this card. Plan ids repeat across runs, so started state is keyed by card. */
+	cardId: string;
 }
 
 export default function swarmExtension(pi: ExtensionAPI): void {
 	let policy: SwarmPolicy = { ...DEFAULT_POLICY };
 	const source = new FixtureSource();
-	const startedPlans = new Set<string>();
+	const startedCards = new Set<string>();
 	let trayHidden = false;
 	let trayTui: TUI | undefined;
 	let uiCtx: ExtensionContext | undefined;
@@ -105,7 +108,8 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 	pi.registerMessageRenderer<PlanDetails>("swarm-plan", (message, options, theme) => {
 		const plan = message.details?.plan;
 		if (!plan) return undefined;
-		const started = startedPlans.has(plan.id);
+		const cardId = message.details?.cardId ?? "";
+		const started = startedCards.has(cardId);
 		const box = new Box(1, 1, (s: string) => theme.bg(started ? "toolSuccessBg" : "toolPendingBg", s));
 		box.addChild({
 			render: (width: number) =>
@@ -113,7 +117,7 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 					kitFor(theme),
 					plan,
 					policy,
-					{ expanded: options.expanded, started: startedPlans.has(plan.id) },
+					{ expanded: options.expanded, started: startedCards.has(cardId) },
 					width,
 				),
 			invalidate() {},
@@ -123,9 +127,16 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 
 	const runPlan = async (goal: string, ctx: ExtensionContext) => {
 		let plan = source.setScene("plan", { goal }).plan;
+		let cardId = "";
 		for (;;) {
 			const text = planLines(plainKit, plan, policy, { expanded: true, started: false }, 200).join("\n");
-			pi.sendMessage<PlanDetails>({ customType: "swarm-plan", content: text, display: true, details: { plan } });
+			cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
+			pi.sendMessage<PlanDetails>({
+				customType: "swarm-plan",
+				content: text,
+				display: true,
+				details: { plan, cardId },
+			});
 			const choices = startChoices(plan);
 			const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
 			if (choice === choices[0]) break;
@@ -154,7 +165,7 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 			ctx.ui.notify(`Swarm ${plan.id} cancelled`, "info");
 			return;
 		}
-		startedPlans.add(plan.id);
+		startedCards.add(cardId);
 		const snap = source.setScene("running", { plan });
 		trayHidden = false;
 		showTray(ctx);
@@ -245,7 +256,6 @@ export default function swarmExtension(pi: ExtensionAPI): void {
 	const loadScene = async (scene: Scene, ctx: ExtensionContext) => {
 		if (scene === "plan") return runPlan("", ctx);
 		const snap = source.setScene(scene);
-		startedPlans.add(snap.plan.id);
 		trayHidden = false;
 		showTray(ctx);
 		if (scene === "board") return openBoard(ctx);

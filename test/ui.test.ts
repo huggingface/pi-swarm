@@ -118,6 +118,33 @@ describe("screen text", () => {
 	});
 });
 
+describe("plan card", () => {
+	it("wraps a multiline brief into separate rows at every width", () => {
+		const base = fixturePlan();
+		const plan = {
+			...base,
+			members: base.members.map((m) =>
+				m.id === "worker-1" ? { ...m, brief: "First requirement\nSecond requirement\n\nThird after a blank line" } : m,
+			),
+		};
+		for (const width of [148, 100, 60]) {
+			const lines = planLines(ansiKit, plan, policy, { expanded: true, started: false }, width);
+			for (const l of lines) {
+				expect(l).not.toMatch(/[\r\n]/);
+				expect(visibleWidth(l)).toBeLessThanOrEqual(width);
+			}
+			const text = plain(lines);
+			const i = text.indexOf("@worker-1");
+			const next = text.indexOf("@worker-2");
+			const block = text.slice(i, next);
+			for (const part of ["First requirement", "Second requirement", "Third after a blank line"]) {
+				expect(block.replace(/\s+/g, " ")).toContain(part.split(" ")[0]);
+			}
+			expect(block.split("\n").length).toBeGreaterThanOrEqual(5);
+		}
+	});
+});
+
 describe("board input", () => {
 	const UP = "\x1b[A";
 	const DOWN = "\x1b[B";
@@ -142,6 +169,21 @@ describe("board input", () => {
 		expect(v.filter).toBe("coordinator");
 		expect(v.visiblePosts().every((p) => p.from === "coordinator" || p.to.includes("coordinator"))).toBe(true);
 		expect(v.visiblePosts().some((p) => p.seq === v.sel)).toBe(true);
+	});
+
+	it("an empty filter shows no message and gives post actions no target", () => {
+		const v = new BoardView(fixtureSnapshot("board"), policy, 10);
+		while (v.filter !== "monitor") v.handleInput("p");
+		expect(v.visiblePosts()).toEqual([]);
+		expect(v.selectedPost()).toBeUndefined();
+		const text = plain(v.render(plainKit, 148, ROWS));
+		expect(text).toContain("No posts from or to monitor");
+		expect(text).not.toMatch(/Message · #10|Post \d+\/\d+ · #10/);
+		expect(text).not.toContain("Unsigned 64-bit");
+		expect(v.handleInput("o")).toBeUndefined();
+		expect(v.handleInput("n")).toBeUndefined();
+		v.handleInput("p"); // back to everyone: the newest post is selected again
+		expect(v.selectedPost()?.seq).toBe(12);
 	});
 
 	it("expands the message, and esc collapses before closing", () => {

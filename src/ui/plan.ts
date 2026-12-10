@@ -89,12 +89,21 @@ export function planLines(
 	const wsW = narrow ? 17 : 19;
 	const idW = 14;
 	lines.push(t.fg("dim", `${cell("member", idW) + cell("workspace", wsW)}brief`));
+	// Briefs are user-editable and may span several lines: wrap each line into its own row,
+	// because one render row must never contain a newline.
+	const briefW = Math.max(10, width - idW - wsW);
 	for (const pm of plan.members) {
-		lines.push(
-			cell(t.fg("accent", `@${pm.id}`), idW) +
-				t.fg("muted", cell(workspaceLabel(pm), wsW)) +
-				pm.brief.replace(/`/g, ""),
-		);
+		const rows = pm.brief
+			.replace(/`/g, "")
+			.split(/\r?\n/)
+			.flatMap((l) => (l.trim() ? wrapTextWithAnsi(l, briefW) : [""]));
+		rows.forEach((row, i) => {
+			lines.push(
+				i === 0
+					? cell(t.fg("accent", `@${pm.id}`), idW) + t.fg("muted", cell(workspaceLabel(pm), wsW)) + row
+					: " ".repeat(idW + wsW) + row,
+			);
+		});
 	}
 	return lines.map((l) => clip(l, width));
 }

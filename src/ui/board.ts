@@ -102,7 +102,8 @@ export class BoardView {
 			const targets = this.filterTargets();
 			this.filter = targets[(targets.indexOf(this.filter) + 1) % targets.length];
 			const vis = this.visiblePosts();
-			if (!vis.some((p) => p.seq === this.sel)) this.sel = vis[vis.length - 1]?.seq ?? this.sel;
+			if (!vis.some((p) => p.seq === this.sel)) this.sel = vis[vis.length - 1]?.seq ?? 0;
+			this.msgScroll = 0;
 		} else if (data === "o" || data === "n") {
 			const m = this.pane === "roster" ? members[this.rosterSel] : this.memberForPost();
 			if (m) return { type: data === "o" ? "open" : "nudge", member: m.id };
@@ -112,8 +113,13 @@ export class BoardView {
 		return undefined;
 	}
 
+	/** The selected post, resolved against the filtered list: undefined when the filter hides it. */
+	selectedPost(): BoardEntry | undefined {
+		return this.visiblePosts().find((p) => p.seq === this.sel);
+	}
+
 	private memberForPost(): MemberView | undefined {
-		const p = this.snap.posts.find((x) => x.seq === this.sel);
+		const p = this.selectedPost();
 		const id = p?.to[0] ?? p?.from;
 		return this.snap.members.find((m) => m.id === id);
 	}
@@ -125,7 +131,7 @@ export class BoardView {
 		const W = width;
 		const border = () => t.fg("borderMuted", "─".repeat(W));
 		const posts = this.visiblePosts();
-		const selPost = snap.posts.find((p) => p.seq === this.sel);
+		const selPost = this.selectedPost();
 		const narrow = W < 120;
 
 		const title =
@@ -145,7 +151,9 @@ export class BoardView {
 					"muted",
 					selPost
 						? `Post ${posts.findIndex((p) => p.seq === selPost.seq) + 1}/${posts.length} · #${selPost.seq} ${route(selPost.from, selPost.to)}${this.follow ? " · new posts scroll in while follow is on" : ""}`
-						: "No posts yet",
+						: this.filter
+							? `No posts from or to ${this.filter}`
+							: "No posts yet",
 				),
 			` ${hints(t, this.hintItems(narrow))}`,
 		];
