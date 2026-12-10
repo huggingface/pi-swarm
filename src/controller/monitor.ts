@@ -124,11 +124,16 @@ export function checkMonitor(input: MonitorInput, rules: MonitorRules = DEFAULT_
 	// Nobody can run: every member is parked with nothing unread, yet the coordinator hasn't reported done.
 	const live = input.members.filter((m) => m.state !== "stopped" && m.state !== "killed" && m.state !== "rules");
 	if (live.length && live.every((m) => m.state === "waiting" && !m.unread.length)) {
-		const lastPost = input.posts.at(-1)?.ts ?? now;
+		// Measure from the last member post: the monitor's own alerts and system notices are not progress,
+		// so they neither reset the idle clock nor change the blocker's key.
+		const meaningful = [...input.posts]
+			.reverse()
+			.find((p) => p.from !== "monitor" && p.from !== "system" && p.kind !== "alert");
+		const lastPost = meaningful?.ts ?? input.posts[0]?.ts ?? now;
 		if (now - lastPost > rules.silentMs) {
 			return {
 				rewake,
-				key: `idle:${input.posts.at(-1)?.seq ?? 0}`,
+				key: `idle:${meaningful?.seq ?? 0}`,
 				stall: {
 					member: "coordinator",
 					detectedAt: now,

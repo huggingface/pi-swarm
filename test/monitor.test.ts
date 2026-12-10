@@ -73,6 +73,14 @@ describe("checkMonitor", () => {
 		expect(checkMonitor(input([member("worker-1"), member("verifier")], posts, true)).stall).toBeUndefined();
 	});
 
+	it("keeps the idle key when the only new post is the monitor's own alert", () => {
+		const posts = [post(1, "worker-1", [], NOW - 6 * MIN)];
+		const before = checkMonitor(input([member("worker-1"), member("verifier")], posts));
+		const alert: BoardEntry = { ...post(2, "monitor", [], NOW - MIN, "Stall: ..."), kind: "alert" };
+		const after = checkMonitor(input([member("worker-1"), member("verifier")], [...posts, alert]));
+		expect(after.key).toBe(before.key);
+	});
+
 	it("gives the same key for the same blocker so it alerts once", () => {
 		const m = member("worker-2", { state: "working", failedCalls: ["bash", "bash", "bash"] });
 		expect(checkMonitor(input([m])).key).toBe(checkMonitor(input([m])).key);
