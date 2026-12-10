@@ -66,9 +66,9 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 ## How a run works
 
 1. `/swarm <goal>` sends a planning prompt. The model calls `swarm_plan` with workers and a verifier; you approve the card.
-2. Start creates a git worktree and branch (`swarm/<member>`) per editing worker, spawns `pi --mode rpc` children on the session's model, and posts each brief to the board. Your session is `@coordinator`.
+2. Start creates a git worktree and branch (`swarm/<run-id>/<member>`, from the current HEAD) per editing worker, and a detached scratch checkout for the verifier, which gets no file-editing tools. It spawns `pi --mode rpc` children on the session's model and posts each brief to the board. Your session is `@coordinator`.
 3. Members coordinate with three tools: `post_message`, `read_board`, and `swarm_wait`, which parks a member as its final call. Parked members make no model calls. An `@mention` of a roster member queues one wake; mentions inside code and unknown names wake nobody. At most `maxActiveTurns` turns run at once, your session's included.
-4. Posts that mention `@coordinator` arrive in your session as messages. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
+4. Posts that mention `@coordinator` arrive in your session as messages. They start a turn only when the turn limit and budget allow, and join a turn already running otherwise. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
 5. The rule-based monitor checks every 30 s, retries missed wakes and alerts once per blocker (silent member others wait on, repeated failing tool call, mention left unread, nobody runnable). Triage can deliver unread posts, nudge, compact, or replace the member from its brief.
 6. `swarm_finish` or `/swarm stop` ends the run. Clean worktrees are removed, and dirty ones and all branches are kept.
 
