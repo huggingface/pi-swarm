@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
-import type { BoardEntry, HostedModel, SwarmPlan } from "../src/types.ts";
+import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
 import { type Script, StubModel } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -95,6 +95,7 @@ function controller(
 	policy: Partial<SwarmPolicy> = {},
 	mentions: BoardEntry[] = [],
 	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
+	coordinatorUsage?: () => Usage,
 ) {
 	const c: SwarmController = track(
 		new SwarmController({
@@ -105,6 +106,7 @@ function controller(
 			memberExtension: MEMBER_EXT,
 			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
 			monitorIntervalMs: 60_000,
+			coordinatorUsage,
 			onCoordinatorMention: (e, o) => {
 				mentions.push(...e);
 				if (onMention) onMention(e, o);
@@ -405,6 +407,45 @@ describe("SwarmController with real Pi children", () => {
 			await c.stop();
 		}
 	}, 120_000);
+
+	describe("the coordinator's usage after the run ends", () => {
+		const session = { costUsd: 0 };
+		const usage = (): Usage => ({ ...ZERO_USAGE, costUsd: session.costUsd });
+		const recorded = (c: SwarmController) =>
+			JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8")).members.coordinator.costUsd;
+
+		it("ended with the coordinator idle: later chat changes nothing", async () => {
+			session.costUsd = 0.25;
+			const c = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, usage);
+			await c.start();
+			await c.stop("Time limit reached");
+			expect(recorded(c)).toBe(0.25);
+			// An unrelated turn afterwards grows the session and reports its responses.
+			c.setCoordinatorBusy(true);
+			session.costUsd = 1.15;
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, input: 900, costUsd: 0.9 });
+			c.setCoordinatorBusy(false);
+			expect(recorded(c)).toBe(0.25);
+			expect(c.results!.members.coordinator!.costUsd).toBe(0.25);
+			expect(c.spent()).toBe(0.25);
+		}, 60_000);
+
+		it("ended mid-turn: that turn counts until it settles, nothing after", async () => {
+			session.costUsd = 0.25;
+			const c = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, usage);
+			await c.start();
+			c.setCoordinatorBusy(true);
+			await c.stop("Time limit reached");
+			session.costUsd = 0.5;
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 0.25 });
+			expect(recorded(c)).toBe(0.5);
+			c.setCoordinatorBusy(false);
+			session.costUsd = 1.4;
+			c.setCoordinatorBusy(true);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 0.9 });
+			expect(recorded(c)).toBe(0.5);
+		}, 60_000);
+	});
 
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();

@@ -205,6 +205,9 @@ export class SwarmController implements SwarmSource {
 	private root = "";
 	private clock: () => number;
 	private coordinatorUsage: Usage = ZERO;
+	// The coordinator's usage once the run is over: set when it ends with the coordinator idle, or when
+	// the coordinator turn in flight at the end settles. Nothing later is the run's.
+	private coordinatorFinal: Usage | undefined;
 	private coordinatorQueued = false;
 	private coordinatorPosts = 0;
 	private branchHead: string | undefined;
@@ -552,6 +555,12 @@ export class SwarmController implements SwarmSource {
 	 * before start() if the session is already mid-turn (it is, when swarm_plan starts the swarm).
 	 */
 	setCoordinatorBusy(busy: boolean): void {
+		if (this.results) {
+			// The run is over: the turn that was in flight at the end has settled (or a new one began).
+			this.coordinatorFinal ??= this.coordinator();
+			this.coordinatorBusy = busy;
+			return;
+		}
 		this.coordinatorBusy = busy;
 		if (busy) {
 			// Mentions that arrived while it was idle and queued can join this turn instead.
@@ -566,14 +575,16 @@ export class SwarmController implements SwarmSource {
 
 	/** The coordinator's usage in this run: its session totals when known, else the reported responses. */
 	private coordinator(): Usage {
-		return this.opts.coordinatorUsage?.() ?? this.coordinatorUsage;
+		return this.coordinatorFinal ?? this.opts.coordinatorUsage?.() ?? this.coordinatorUsage;
 	}
 
 	/**
 	 * Usage of a completed coordinator response. With `coordinatorUsage` set, its totals replace the
-	 * running sum; either way results.json is rewritten if the run already ended.
+	 * running sum; either way results.json is rewritten if the run already ended, as long as the
+	 * coordinator turn in flight at the end has not settled.
 	 */
 	recordCoordinatorUsage(delta: Usage): void {
+		if (this.coordinatorFinal) return;
 		this.coordinatorUsage = addUsage(this.coordinatorUsage, delta);
 		if (this.results) {
 			this.results.members.coordinator = { ...this.results.members.coordinator!, ...this.coordinator() };
@@ -997,6 +1008,9 @@ export class SwarmController implements SwarmSource {
 			text: `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · worktrees removed ${cleaned.removed.length}${cleaned.kept.length ? `, kept ${cleaned.kept.map((k) => `${k.worktree.member} (${k.reason})`).join(", ")}` : ""}`,
 		});
 		const results = this.writeResults(outcome, summary, cleaned);
+		// Ended with the coordinator idle: its usage is final now. Mid-turn (swarm_finish, or a stop
+		// while it works), that turn still counts until it settles.
+		if (!this.coordinatorBusy) this.coordinatorFinal = this.coordinator();
 		this.emit();
 		return results;
 	}

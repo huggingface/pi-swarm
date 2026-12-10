@@ -28,10 +28,15 @@ interface Tool {
 }
 
 // A swarm that only replays fixtures, standing in for the controller.
-function fakeFactory(log: string[], seen: { opts?: Parameters<SwarmFactory>[0] } = {}): SwarmFactory {
+function fakeFactory(
+	log: string[],
+	seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {},
+): SwarmFactory {
 	return (opts) => {
 		seen.opts = opts;
 		const f = new FixtureSource();
+		// The run ending without the coordinator (its time limit or budget).
+		seen.endOnItsOwn = () => f.stop();
 		const posts: BoardEntry[] = [];
 		const swarm: LiveSwarm = {
 			runId: `${opts.plan.id}-run`,
@@ -104,7 +109,7 @@ function fakePi() {
 	const entries: string[] = [];
 	// The coordinator's session entries, as Pi's sessionManager returns them.
 	const session: { type: string; usage?: unknown; message?: unknown }[] = [];
-	const seen: { opts?: Parameters<SwarmFactory>[0] } = {};
+	const seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {};
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -293,6 +298,19 @@ describe("extension wiring", () => {
 		f.handlers.get("agent_start")?.({}, f.ctx);
 		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.75 } } } }, f.ctx);
 		expect(f.log).not.toContain("usage 0.75");
+	});
+
+	it("a run that ends on its own while the coordinator is idle takes nothing from later chat", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.seen.endOnItsOwn!();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.9 } } } }, f.ctx);
+		f.handlers.get("session_compact")?.({ compactionEntry: { usage: { cost: { total: 0.4 } } } }, f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.log).not.toContain("usage 0.9");
+		expect(f.log).not.toContain("usage 0.4");
+		expect(f.log.filter((l) => l === "busy true")).toEqual([]);
 	});
 
 	it("a second plan opens pending and expanded; the first card stays started", async () => {

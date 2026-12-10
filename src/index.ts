@@ -216,6 +216,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			coordinatorActive = true;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
+			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
+			// this turn: only a turn in flight when a run ends still counts toward it.
+			if (!running()) usageTarget = undefined;
 			usageTarget?.setCoordinatorBusy(true);
 		});
 		pi.on("message_end", (event) => {
