@@ -1,5 +1,6 @@
 // A scripted OpenAI-compatible chat endpoint for tests. Pi's `huggingface` provider is pointed
 // at it through models.json, so swarm members run real Pi turns with no paid calls.
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -45,7 +46,7 @@ export class StubModel {
 					.filter((m) => m.role === "system" || m.role === "developer")
 					.map((m) => textOf(m.content))
 					.join("\n");
-				const member = /You are @([\w-]+)/.exec(system)?.[1] ?? "unknown";
+				const member = /You are @([\w-]+)/.exec(system)?.[1] ?? "coordinator";
 				const users = messages.map((m, i) => ({ m, i })).filter((x) => x.m.role === "user");
 				const lastUserIdx = users.at(-1)?.i ?? 0;
 				const step = messages.slice(lastUserIdx).filter((m) => m.role === "tool").length;
@@ -99,4 +100,32 @@ export class StubModel {
 	async stop(): Promise<void> {
 		await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
 	}
+}
+
+/** Write a Pi agent dir whose `huggingface` provider points at the stub. Returns env for Pi. */
+export function stubAgentEnv(home: string, url: string): Record<string, string> {
+	const dir = `${home}/.pi/agent`;
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		`${dir}/models.json`,
+		JSON.stringify({
+			providers: {
+				huggingface: {
+					baseUrl: url,
+					models: [
+						{
+							id: "Qwen/Qwen3.8-27B:wafer",
+							name: "Qwen/Qwen3.8-27B:wafer",
+							reasoning: false,
+							input: ["text"],
+							contextWindow: 262144,
+							maxTokens: 32768,
+							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+						},
+					],
+				},
+			},
+		}),
+	);
+	return { HOME: home, PI_CODING_AGENT_DIR: dir, HF_TOKEN: "stub-token", PI_OFFLINE: "1" };
 }
