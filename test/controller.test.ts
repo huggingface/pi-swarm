@@ -90,7 +90,12 @@ function plan(): SwarmPlan {
 	};
 }
 
-function controller(cwd: string, policy: Partial<SwarmPolicy> = {}, mentions: BoardEntry[] = []) {
+function controller(
+	cwd: string,
+	policy: Partial<SwarmPolicy> = {},
+	mentions: BoardEntry[] = [],
+	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
+) {
 	return new SwarmController({
 		cwd,
 		plan: plan(),
@@ -99,7 +104,10 @@ function controller(cwd: string, policy: Partial<SwarmPolicy> = {}, mentions: Bo
 		memberExtension: MEMBER_EXT,
 		env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
 		monitorIntervalMs: 60_000,
-		onCoordinatorMention: (e) => mentions.push(...e),
+		onCoordinatorMention: (e, o) => {
+			mentions.push(...e);
+			onMention?.(e, o);
+		},
 	});
 }
 
@@ -307,6 +315,76 @@ describe("SwarmController with real Pi children", () => {
 			await c.stop();
 		}
 	}, 90_000);
+
+	it("a coordinator already mid-turn holds its slot before members start", async () => {
+		const cwd = repo();
+		const c = controller(cwd, { maxActiveTurns: 1 });
+		const from = stub.requests.length;
+		c.setCoordinatorBusy(true);
+		try {
+			await c.start();
+			await sleep(1500);
+			expect(stub.requests.length).toBe(from);
+			expect(c.snapshot().members.every((m) => m.wakes === 0)).toBe(true);
+			c.setCoordinatorBusy(false);
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.wakes === 1, 20_000, "wake");
+		} finally {
+			await c.stop();
+		}
+	}, 60_000);
+
+	it("coordinator wakes wait for a free turn and respect the budget", async () => {
+		// Budget: a mention of the coordinator is held like any other wake.
+		const held: BoardEntry[] = [];
+		const b = controller(repo(), { budgetUsd: 0.000001 }, held);
+		await b.start();
+		b.board.postSync("worker-1", { text: "@coordinator a question" });
+		await sleep(300);
+		expect(held).toEqual([]);
+		expect(b.board.entries.some((e) => e.text.startsWith("budget:"))).toBe(true);
+		await b.stop();
+
+		// Turn limit: with one turn allowed, the coordinator is woken only when no member runs,
+		// and its reserved slot holds member wakes until its turn settles.
+		const seen: { trigger: boolean; busyChildren: number }[] = [];
+		let c: SwarmController | undefined;
+		c = controller(repo(), { maxActiveTurns: 1 }, [], (_e, o) => {
+			const busy = c!
+				.snapshot()
+				.members.filter((m) => m.role !== "coordinator" && (m.state === "working" || m.state === "tool"));
+			seen.push({ trigger: o.triggerTurn, busyChildren: busy.length });
+		});
+		hook = (r) => {
+			if (r.member === "worker-1" && r.step === 0 && r.turn === 0) return { tool: "read_board", delayMs: 1500 };
+			return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(
+				() => c!.snapshot().members.find((m) => m.id === "worker-1")!.state === "working",
+				20_000,
+				"w1 working",
+			);
+			c.board.postSync("worker-1", { text: "@coordinator quick question" });
+			await sleep(300);
+			expect(seen).toEqual([]);
+			await until(() => seen.length > 0, 30_000, "coordinator wake");
+			expect(seen[0]).toEqual({ trigger: true, busyChildren: 0 });
+			const wakes = c.snapshot().members.find((m) => m.id === "worker-1")!.wakes;
+			c.board.postSync("verifier", { text: "@worker-1 one more" });
+			await sleep(1000);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(wakes);
+			c.setCoordinatorBusy(false);
+			await until(() => c!.snapshot().members.find((m) => m.id === "worker-1")!.wakes === wakes + 1, 20_000, "rewake");
+			// A coordinator already mid-turn takes new posts as follow-ups, without a new turn.
+			c.setCoordinatorBusy(true);
+			c.board.postSync("verifier", { text: "@coordinator fyi" });
+			expect(seen.at(-1)).toEqual({ trigger: false, busyChildren: expect.any(Number) });
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 120_000);
 
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();

@@ -71,7 +71,12 @@ function fakeFactory(log: string[]): SwarmFactory {
 			compact: async (id) => `Compacted @${id}`,
 			replace: async (id) => `Replaced @${id}`,
 			recent: () => [],
-			setCoordinatorBusy: (b) => log.push(`busy ${b}`),
+			setCoordinatorBusy: (b) => {
+				log.push(`busy ${b}`);
+			},
+			recordCoordinatorUsage: (u) => {
+				log.push(`usage ${u.costUsd}`);
+			},
 		};
 		return swarm;
 	};
@@ -225,6 +230,35 @@ describe("extension wiring", () => {
 		f.handlers.get("agent_start")?.({}, f.ctx);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
 		expect(f.log).toEqual(expect.arrayContaining(["busy true", "busy false"]));
+	});
+
+	it("the planning turn holds its slot and is charged before members start", async () => {
+		const f = fakePi();
+		// swarm_plan runs inside a coordinator turn that began before any swarm existed.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.(
+			{ message: { role: "assistant", usage: { input: 1000, output: 100, cost: { total: 0.25 } } } },
+			f.ctx,
+		);
+		await f.swarmPlan();
+		const start = f.log.indexOf("start gguf-peek");
+		expect(f.log.indexOf("busy true")).toBeGreaterThanOrEqual(0);
+		expect(f.log.indexOf("busy true")).toBeLessThan(start);
+		expect(f.log.indexOf("usage 0.25")).toBeLessThan(start);
+	});
+
+	it("usage from the turn that finishes the swarm still reaches it", async () => {
+		const f = fakePi();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		await f.swarmPlan();
+		await f.tool("swarm_finish", { summary: "done" });
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.5 } } } }, f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.log).toContain("usage 0.5");
+		// After that turn settles, later chat is not charged to the finished swarm.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.75 } } } }, f.ctx);
+		expect(f.log).not.toContain("usage 0.75");
 	});
 
 	it("a second plan opens pending and expanded; the first card stays started", async () => {

@@ -63,7 +63,8 @@ export interface LiveSwarm extends SwarmSource {
 	compact(id: MemberId): Promise<string>;
 	replace(id: MemberId): Promise<string>;
 	recent(id: MemberId): string[];
-	setCoordinatorBusy(busy: boolean, usage?: Usage): void;
+	setCoordinatorBusy(busy: boolean): void;
+	recordCoordinatorUsage(delta: Usage): void;
 }
 
 export type SwarmFactory = (
@@ -107,7 +108,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let trayHidden = false;
 		let trayTui: TUI | undefined;
 		let uiCtx: ExtensionContext | undefined;
-		let coordinatorUsage: Usage = { input: 0, output: 0, costUsd: 0 };
+		// The user's session is the coordinator. Its activity is tracked whether or not a swarm runs,
+		// because swarm_plan starts the swarm in the middle of a coordinator turn.
+		let coordinatorActive = false;
+		let turnUsage: Usage = { input: 0, output: 0, costUsd: 0 };
+		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
+		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
+		let usageTarget: LiveSwarm | undefined;
 
 		const source = (): SwarmSource => live ?? fixture;
 		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
@@ -182,19 +189,33 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
-		pi.on("agent_start", () => running()?.setCoordinatorBusy(true));
+		pi.on("agent_start", () => {
+			coordinatorActive = true;
+			turnUsage = { input: 0, output: 0, costUsd: 0 };
+			usageTarget?.setCoordinatorBusy(true);
+		});
 		pi.on("message_end", (event) => {
 			const msg = (
 				event as { message?: { role?: string; usage?: { input?: number; output?: number; cost?: { total?: number } } } }
 			).message;
-			if (!running() || msg?.role !== "assistant" || !msg.usage) return;
-			coordinatorUsage = {
-				input: coordinatorUsage.input + (msg.usage.input ?? 0),
-				output: coordinatorUsage.output + (msg.usage.output ?? 0),
-				costUsd: coordinatorUsage.costUsd + (msg.usage.cost?.total ?? 0),
+			if (msg?.role !== "assistant" || !msg.usage) return;
+			const delta: Usage = {
+				input: msg.usage.input ?? 0,
+				output: msg.usage.output ?? 0,
+				costUsd: msg.usage.cost?.total ?? 0,
 			};
+			turnUsage = {
+				input: turnUsage.input + delta.input,
+				output: turnUsage.output + delta.output,
+				costUsd: turnUsage.costUsd + delta.costUsd,
+			};
+			usageTarget?.recordCoordinatorUsage(delta);
 		});
-		pi.on("agent_settled", () => running()?.setCoordinatorBusy(false, coordinatorUsage));
+		pi.on("agent_settled", () => {
+			coordinatorActive = false;
+			usageTarget?.setCoordinatorBusy(false);
+			if (!running()) usageTarget = undefined;
+		});
 
 		// 7a: plan card, drawn as a tool-style box. Collapses to one line once started.
 		pi.registerMessageRenderer<PlanDetails>("swarm-plan", (message, options, theme) => {
@@ -274,14 +295,16 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			});
 		};
 
-		const onMention = (entries: BoardEntry[]) => {
+		// The controller decides whether a mention may start a coordinator turn (turn limit and budget);
+		// otherwise the posts join the session's current turn as follow-ups.
+		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
 			pi.sendMessage(
 				{
 					customType: "swarm",
 					content: `Board posts for you (@coordinator):\n\n${entries.map(formatEntry).join("\n\n")}`,
 					display: true,
 				},
-				{ triggerTurn: true, deliverAs: "followUp" },
+				opts.triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
 			);
 		};
 		const onAlert = (stall: StallReport, entry: BoardEntry) => {
@@ -307,7 +330,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			fixture.clear();
 			live = swarm;
 			swarm.subscribe(refresh);
-			coordinatorUsage = { input: 0, output: 0, costUsd: 0 };
+			// Reserve the coordinator's slot before members start, and charge the planning turn so far.
+			usageTarget = swarm;
+			swarm.setCoordinatorBusy(coordinatorActive);
+			swarm.recordCoordinatorUsage(turnUsage);
 			await swarm.start();
 			startedCards.add(cardId);
 			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...COORDINATOR_TOOLS])]);
@@ -366,6 +392,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					return { content: text(await startLive(approved.plan, approved.cardId, ctx)), details: {} };
 				} catch (err) {
 					live = undefined;
+					usageTarget = undefined;
 					refresh();
 					throw new Error(`The swarm did not start: ${(err as Error).message}`);
 				}
@@ -588,6 +615,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				return;
 			}
 			const r = await swarm.stop();
+			if (!coordinatorActive) usageTarget = undefined;
 			ctx.ui.setWidget(WIDGET, undefined);
 			refresh();
 			ctx.ui.notify(

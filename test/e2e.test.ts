@@ -128,6 +128,20 @@ describe("end to end in real Pi", () => {
 			expect(stub.count("verifier")).toBe(3);
 			// The coordinator planned (2 requests) and finished after the verifier's mention (2 requests).
 			expect(stub.count("coordinator")).toBe(4);
+			// Exact cost: every stub reply is 1000 in / 100 out at $0.06 / $1.96 per M = $0.000256.
+			// The coordinator's planning turn and the turn that called swarm_finish (whose last reply
+			// lands after results.json is first written) are both counted.
+			const PER = 0.000256;
+			const end2 = Date.now() + 10_000;
+			while (Math.abs(results().members.coordinator.costUsd - 4 * PER) > 1e-9 && Date.now() < end2) {
+				await new Promise((res) => setTimeout(res, 100));
+			}
+			const final = results();
+			expect(final.members.coordinator.costUsd).toBeCloseTo(4 * PER, 9);
+			expect(final.members["worker-1"].costUsd).toBeCloseTo(3 * PER, 9);
+			expect(final.members.verifier.costUsd).toBeCloseTo(3 * PER, 9);
+			expect(final.totals.costUsd).toBeCloseTo(10 * PER, 9);
+			expect(final.members.coordinator.input).toBe(4000);
 		} finally {
 			child.stdin.end();
 			child.kill("SIGTERM");

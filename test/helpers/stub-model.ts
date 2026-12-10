@@ -4,7 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type Step = { text: string } | { tool: string; args?: Record<string, unknown> };
+export type Step = ({ text: string } | { tool: string; args?: Record<string, unknown> }) & {
+	/** Hold the reply this long, to keep a turn in flight. */
+	delayMs?: number;
+};
 
 interface ChatMessage {
 	role: string;
@@ -59,38 +62,45 @@ export class StubModel {
 				};
 				this.requests.push(r);
 				const reply = this.script(r);
-				res.writeHead(200, { "content-type": "text/event-stream" });
-				const chunk = (delta: unknown, finish: string | null = null) =>
-					res.write(
-						`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`,
-					);
-				if ("tool" in reply) {
-					chunk({
-						role: "assistant",
-						tool_calls: [
-							{
-								index: 0,
-								id: `call_${this.requests.length}`,
-								type: "function",
-								function: { name: reply.tool, arguments: JSON.stringify(reply.args ?? {}) },
-							},
-						],
-					});
-					chunk({}, "tool_calls");
-				} else {
-					chunk({ role: "assistant", content: reply.text });
-					chunk({}, "stop");
-				}
-				res.write(
-					`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } })}\n\n`,
-				);
-				res.end("data: [DONE]\n\n");
+				setTimeout(() => this.send(res, json.model, reply), reply.delayMs ?? 0);
 			});
 		});
 		await new Promise<void>((r) => this.server?.listen(0, "127.0.0.1", () => r()));
 		const port = (this.server.address() as AddressInfo).port;
 		this.url = `http://127.0.0.1:${port}/v1`;
 		return this.url;
+	}
+
+	private send(res: import("node:http").ServerResponse, model: string | undefined, reply: Step): void {
+		const json = { model };
+		{
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			const chunk = (delta: unknown, finish: string | null = null) =>
+				res.write(
+					`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`,
+				);
+			if ("tool" in reply) {
+				chunk({
+					role: "assistant",
+					tool_calls: [
+						{
+							index: 0,
+							id: `call_${this.requests.length}`,
+							type: "function",
+							function: { name: reply.tool, arguments: JSON.stringify(reply.args ?? {}) },
+						},
+					],
+				});
+				chunk({}, "tool_calls");
+			} else {
+				chunk({ role: "assistant", content: reply.text });
+				chunk({}, "stop");
+			}
+			res.write(
+				`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } })}\n\n`,
+			);
+			res.end("data: [DONE]\n\n");
+		}
 	}
 
 	count(member: string): number {

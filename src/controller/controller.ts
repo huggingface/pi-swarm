@@ -39,7 +39,12 @@ export interface ControllerOptions {
 	rules?: MonitorRules;
 	monitorIntervalMs?: number;
 	/** Posts that mention the coordinator, to deliver into the user's session. */
-	onCoordinatorMention?: (entries: BoardEntry[]) => void;
+	/**
+	 * Posts that mention the coordinator, to deliver into the user's session. `triggerTurn` is true
+	 * when the controller admitted a new coordinator turn (its slot is reserved until
+	 * setCoordinatorBusy(false)); false when the session is already mid-turn and takes them as follow-ups.
+	 */
+	onCoordinatorMention?: (entries: BoardEntry[], opts: { triggerTurn: boolean }) => void;
 	/** A new stall alert was posted. */
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
@@ -159,6 +164,7 @@ export class SwarmController implements SwarmSource {
 	private root = "";
 	private clock: () => number;
 	private coordinatorUsage: Usage = ZERO;
+	private coordinatorQueued = false;
 	results: RunResults | undefined;
 
 	constructor(private opts: ControllerOptions) {
@@ -434,25 +440,69 @@ export class SwarmController implements SwarmSource {
 			if (this.stall?.member === e.from) this.clearStall();
 		}
 		for (const id of e.to) {
-			if (id === "coordinator") this.deliverToCoordinator();
+			if (id === "coordinator") this.wakeCoordinator();
 			else this.wake(id);
 		}
 		this.emit();
 	}
 
-	private deliverToCoordinator(): void {
+	/**
+	 * A mention of the coordinator. If the user's session is mid-turn, the posts join that turn as
+	 * follow-ups and need no slot. Otherwise a coordinator wake is queued behind the same turn limit
+	 * and budget as member wakes.
+	 */
+	private wakeCoordinator(): void {
+		if (this.phase === "stopped" || this.phase === "done") return;
+		if (!this.board.unreadFor("coordinator").length) return;
+		if (this.coordinatorBusy) {
+			this.deliverToCoordinator(false);
+			return;
+		}
+		if (this.coordinatorQueued) return;
+		this.coordinatorQueued = true;
+		this.queue.push("coordinator");
+		this.pump();
+	}
+
+	private deliverToCoordinator(triggerTurn: boolean): void {
 		const unread = this.board.unreadFor("coordinator");
 		if (!unread.length) return;
 		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 		this.board.markRead("coordinator", unread.at(-1)!);
-		this.opts.onCoordinatorMention?.(entries);
+		this.opts.onCoordinatorMention?.(entries, { triggerTurn });
 	}
 
-	/** Coordinator turns in the user's session count toward maxActiveTurns. */
-	setCoordinatorBusy(busy: boolean, usage?: Usage): void {
+	/**
+	 * The user's session started or settled a turn. Its turns count toward maxActiveTurns; call this
+	 * before start() if the session is already mid-turn (it is, when swarm_plan starts the swarm).
+	 */
+	setCoordinatorBusy(busy: boolean): void {
 		this.coordinatorBusy = busy;
-		if (usage) this.coordinatorUsage = usage;
-		if (!busy) this.pump();
+		if (busy) {
+			// Mentions that arrived while it was idle and queued can join this turn instead.
+			if (this.coordinatorQueued) {
+				this.coordinatorQueued = false;
+				this.queue = this.queue.filter((q) => q !== "coordinator");
+			}
+			this.deliverToCoordinator(false);
+		} else this.pump();
+		this.emit();
+	}
+
+	/** Usage of a completed coordinator response. Updates results.json if the run already ended. */
+	recordCoordinatorUsage(delta: Usage): void {
+		this.coordinatorUsage = {
+			input: this.coordinatorUsage.input + delta.input,
+			output: this.coordinatorUsage.output + delta.output,
+			costUsd: this.coordinatorUsage.costUsd + delta.costUsd,
+		};
+		if (this.results) {
+			this.results.members.coordinator = { ...this.coordinatorUsage, wakes: 0, turns: 0, toolErrors: 0 };
+			this.results.totals = totals(
+				Object.values(this.results.members).map((u) => ({ usage: u }) as unknown as MemberView),
+			);
+			this.board.writeJson("results.json", this.results);
+		}
 		this.emit();
 	}
 
@@ -512,6 +562,18 @@ export class SwarmController implements SwarmSource {
 				return;
 			}
 			const id = this.queue.shift()!;
+			if (id === "coordinator") {
+				this.coordinatorQueued = false;
+				if (this.coordinatorBusy) {
+					this.deliverToCoordinator(false);
+					continue;
+				}
+				if (!this.board.unreadFor("coordinator").length) continue;
+				// Reserve the slot now; the session reports the turn's end with setCoordinatorBusy(false).
+				this.coordinatorBusy = true;
+				this.deliverToCoordinator(true);
+				continue;
+			}
 			const m = this.members.get(id);
 			if (!m) continue;
 			m.queued = false;
