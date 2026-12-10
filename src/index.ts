@@ -2,6 +2,8 @@
 // `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
 // controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
@@ -30,6 +32,7 @@ export const SUBCOMMANDS: readonly { name: string; description: string }[] = [
 	{ name: "status", description: "Show members, tokens and cost" },
 	{ name: "triage", description: "Open stall triage (alt+t)" },
 	{ name: "stop", description: "Stop the swarm, or one member: /swarm stop @worker-1" },
+	{ name: "plan", description: "Start a saved plan for approval: /swarm plan <file.json>" },
 	{ name: "demo", description: `Load a fixture scene: ${SCENES.join(", ")}` },
 ];
 
@@ -65,6 +68,8 @@ export interface LiveSwarm extends SwarmSource {
 	recent(id: MemberId): string[];
 	setCoordinatorBusy(busy: boolean): void;
 	recordCoordinatorUsage(delta: Usage): void;
+	/** The coordinator's SWARM.md prompt (team, board, role: coordinator). */
+	coordinatorPrompt?(): string;
 }
 
 export type SwarmFactory = (
@@ -343,6 +348,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const snap = swarm.snapshot();
 			const briefs = snap.posts.filter((p) => p.kind === "brief").map((p) => p.seq);
 			return [
+				...(swarm.coordinatorPrompt ? [swarm.coordinatorPrompt(), "\n\n"] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member), read_board to catch up,",
 				`and swarm_finish once @verifier has signed off and you have proposed the merge${policy.merge === "user" ? " for the user to run" : ""}. Do not edit the members' files yourself.`,
@@ -637,6 +643,55 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			pi.sendUserMessage(planningPrompt(goal));
 		};
 
+		/**
+		 * Start a saved plan ({id, goal, members}, e.g. an earlier run's plan.json) on the session's
+		 * model, after the usual approval. The coordinator then gets its prompt and the start notice.
+		 */
+		const planFromFile = async (file: string, ctx: ExtensionContext) => {
+			if (running()) {
+				ctx.ui.notify("A swarm is already running. Stop it with /swarm stop first.", "warning");
+				return;
+			}
+			if (!ctx.model) {
+				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
+				return;
+			}
+			let input: PlanInput;
+			try {
+				const raw = JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")) as PlanInput;
+				input = {
+					id: raw.id,
+					goal: raw.goal,
+					members: raw.members
+						.filter((m) => m.role === "worker" || m.role === "verifier")
+						.map((m) => {
+							const kind = (m.workspace as { kind?: string } | string | undefined) ?? undefined;
+							const ws = typeof kind === "string" ? kind : kind?.kind;
+							return {
+								id: m.id,
+								role: m.role,
+								brief: m.brief,
+								...(ws === "worktree" || ws === "shared" || ws === "readonly" ? { workspace: ws } : {}),
+							};
+						}),
+				};
+			} catch (err) {
+				ctx.ui.notify(`Could not read plan ${file}: ${(err as Error).message}`, "warning");
+				return;
+			}
+			const approved = await confirmPlan(buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel)), ctx);
+			if (!approved) return;
+			try {
+				const started = await startLive(approved.plan, approved.cardId, ctx);
+				pi.sendUserMessage(started);
+			} catch (err) {
+				live = undefined;
+				usageTarget = undefined;
+				refresh();
+				ctx.ui.notify(`The swarm did not start: ${(err as Error).message}`, "warning");
+			}
+		};
+
 		pi.registerCommand("swarm", {
 			description: "Plan and start a swarm: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
@@ -668,6 +723,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 						return openTriage(ctx);
 					case "stop":
 						return stop(rest, ctx);
+					case "plan":
+						return planFromFile(rest, ctx);
 					case "demo": {
 						const scene = (rest || "running") as Scene;
 						if (!SCENES.includes(scene)) {

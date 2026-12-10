@@ -11,7 +11,38 @@ describe("policy", () => {
 			userPosts: "via-coordinator",
 			stallTriage: "shortcut",
 			maxActiveTurns: 2,
+			board: { wake: ["mention"] },
+			warnMinutes: 10,
+			keepGoing: false,
 		});
+	});
+
+	it("validates board rules and run timing", () => {
+		const warnings: string[] = [];
+		const p = applyPolicy(
+			{ ...DEFAULT_POLICY },
+			{
+				board: { maxLen: 4000, minPostGapS: 5, maxPosts: 40, wake: ["mention", "thread", "channel"], bogus: 1 },
+				timeLimitMinutes: 60,
+				keepGoing: true,
+				warnMinutes: -1,
+			},
+			"swarm.json",
+			(m) => warnings.push(m),
+		);
+		expect(p.board).toEqual({ maxLen: 4000, minPostGapS: 5, maxPosts: 40, wake: ["mention", "thread", "channel"] });
+		expect(p.timeLimitMinutes).toBe(60);
+		expect(p.keepGoing).toBe(true);
+		expect(p.warnMinutes).toBe(10);
+		expect(warnings).toEqual([
+			"swarm.json: unknown key board.bogus",
+			"swarm.json: warnMinutes must be a positive number",
+		]);
+		const bad: string[] = [];
+		expect(applyPolicy({ ...DEFAULT_POLICY }, { board: { wake: ["shout"] } }, "x", (m) => bad.push(m)).board).toEqual({
+			wake: ["mention"],
+		});
+		expect(bad).toEqual(["x: board.wake must list some of mention, thread, channel"]);
 	});
 
 	it("applies valid overrides and reports bad ones", () => {

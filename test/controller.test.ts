@@ -485,4 +485,81 @@ describe("SwarmController with real Pi children", () => {
 		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
 		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
 	}, 30_000);
+
+	it("members get the SWARM.md prompt, tool texts and a shared branch; results count posts and silence", async () => {
+		const cwd = repo();
+		writeFileSync(join(cwd, "SWARM.md"), "## tool: read_board\n\nCatch up on the board (project text).\n");
+		const c = controller(cwd, { board: { maxLen: 30, wake: ["mention"] } });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "worker-1") {
+				if (r.step === 0) return { tool: "read_board" };
+				if (r.step === 1) return { tool: "post_message", args: { text: "x".repeat(40) } };
+				if (r.step === 2) return { tool: "post_message", args: { text: "landed abc @verifier" } };
+				return { tool: "swarm_wait" };
+			}
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			return undefined;
+		};
+		let results: Awaited<ReturnType<typeof c.stop>> | undefined;
+		try {
+			await c.start();
+			expect(execFileSync("git", ["branch", "--list", c.branch], { cwd }).toString()).toContain(c.branch);
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 3), 30_000, "worker parks");
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn >= 1 && r.step === 1), 30_000, "verifier");
+			const first = mine().find((r) => r.member === "worker-1")!;
+			expect(first.system).toContain(`git push . HEAD:${c.branch}`);
+			expect(first.system).toContain("Your brief: Build reader.py");
+			expect(first.tools.find((t) => t.name === "read_board")?.description).toBe(
+				"Catch up on the board (project text).",
+			);
+			expect(first.lastUser).toContain("New posts for you on the swarm board");
+			expect(first.lastUser).toContain("claim your piece");
+			// The over-long post comes back as a tool error naming the limit.
+			const afterLong = mine().find((r) => r.member === "worker-1" && r.step === 2)!;
+			expect(JSON.stringify(afterLong.messages.at(-1))).toContain("the board allows 30");
+		} finally {
+			hook = undefined;
+			results = await c.stop();
+		}
+		expect(results.members["worker-1"]).toMatchObject({ posts: 1, reads: 1 });
+		expect(results.members.verifier?.posts).toBe(0);
+		expect(results.silent).toEqual(["verifier"]);
+		expect(results.branch.name).toBe(c.branch);
+		expect(results.prompts.sources.at(-1)).toBe(join(cwd, "SWARM.md"));
+		expect(results.members["worker-1"]?.toolErrors).toBe(1);
+	}, 90_000);
+
+	it("a timed run sends the time warning, keep-going and final round, then stops itself", async () => {
+		const cwd = repo();
+		const mentions: BoardEntry[] = [];
+		const c: SwarmController = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY, timeLimitMinutes: 0.08, warnMinutes: 0.03, keepGoing: true },
+			pi: { command: process.execPath, args: [CLI] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+			monitorIntervalMs: 300,
+			onCoordinatorMention: (e, o) => {
+				mentions.push(...e);
+				if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+			},
+		});
+		hook = (r) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		try {
+			await c.start();
+			await until(() => c.results !== undefined, 30_000, "the run to stop itself");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+		const system = c.board.entries.filter((e) => e.from === "system").map((e) => e.text);
+		expect(system.some((t) => t.startsWith("There is still time left"))).toBe(true);
+		expect(system.some((t) => /^About \d+ minutes remain/.test(t))).toBe(true);
+		expect(system.some((t) => t.startsWith("The run is ending"))).toBe(true);
+		expect(mentions.some((e) => e.text.startsWith("There is still time left"))).toBe(true);
+		expect(c.results).toMatchObject({ outcome: "stopped", summary: "Time limit reached" });
+	}, 60_000);
 });

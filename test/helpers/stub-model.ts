@@ -15,6 +15,9 @@ interface ChatMessage {
 }
 
 export interface StubRequest {
+	/** The system prompt, and the tools offered with their descriptions. */
+	system: string;
+	tools: { name: string; description: string }[];
 	member: string;
 	/** Index of this turn for the member: user messages seen so far, minus one. */
 	turn: number;
@@ -43,7 +46,11 @@ export class StubModel {
 				body += d;
 			});
 			req.on("end", () => {
-				const json = JSON.parse(body || "{}") as { messages?: ChatMessage[]; model?: string };
+				const json = JSON.parse(body || "{}") as {
+					messages?: ChatMessage[];
+					model?: string;
+					tools?: { function?: { name?: string; description?: string } }[];
+				};
 				const messages = json.messages ?? [];
 				const system = messages
 					.filter((m) => m.role === "system" || m.role === "developer")
@@ -54,6 +61,11 @@ export class StubModel {
 				const lastUserIdx = users.at(-1)?.i ?? 0;
 				const step = messages.slice(lastUserIdx).filter((m) => m.role === "tool").length;
 				const r: StubRequest = {
+					system,
+					tools: (json.tools ?? []).map((t) => ({
+						name: t.function?.name ?? "",
+						description: t.function?.description ?? "",
+					})),
 					member,
 					turn: Math.max(0, users.length - 1),
 					step,

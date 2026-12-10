@@ -8,6 +8,7 @@ import { type BoardHandler, BoardServer } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
 import type { SwarmPolicy } from "../policy.ts";
+import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
 import {
 	type BoardEntry,
@@ -51,6 +52,8 @@ export interface ControllerOptions {
 	onNotice?: (text: string) => void;
 	/** Every RPC event from a member's Pi, for measurement (the smoke harness counts tool calls). */
 	onMemberEvent?: (member: MemberId, e: RpcEvent) => void;
+	/** The SWARM.md prompt layer. Default: the bundled one with the project's SWARM.md over it. */
+	prompts?: SwarmPrompts;
 }
 
 export interface PiCommand {
@@ -84,6 +87,9 @@ interface Member {
 	/** Board read cursor when the current turn started, to tell a productive turn from a failed one. */
 	cursorAtTurn: number;
 	lastError?: string;
+	/** Board posts made and read_board calls, to spot silent members. */
+	posts: number;
+	reads: number;
 }
 
 export interface RunResults {
@@ -100,7 +106,12 @@ export interface RunResults {
 	wallMs: number;
 	commit?: string;
 	policy: SwarmPolicy;
-	members: Record<MemberId, Usage & { wakes: number; turns: number; toolErrors: number }>;
+	members: Record<MemberId, Usage & { wakes: number; turns: number; toolErrors: number; posts: number; reads: number }>;
+	/** Workers and verifiers that never posted. */
+	silent: MemberId[];
+	/** The team's shared branch and its last commit. */
+	branch: { name: string; commit?: string };
+	prompts: { sources: string[]; hash: string };
 	totals: Usage;
 	posts: number;
 	stalls: { member: MemberId; rules: string[]; at: string; alertSeq: number }[];
@@ -111,6 +122,8 @@ export interface RunResults {
 export const READONLY_EXCLUDED = ["edit", "write", "codemode"];
 
 const ZERO: Usage = { input: 0, output: 0, costUsd: 0 };
+/** How long members get to land work after the final round, before a timed run stops. */
+export const FINAL_GRACE_MS = 180_000;
 const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
 
 export const runIdFor = (plan: SwarmPlan, now: number): string => {
@@ -120,27 +133,48 @@ export const runIdFor = (plan: SwarmPlan, now: number): string => {
 	return `${plan.id}-${stamp}-${randomBytes(2).toString("hex")}`;
 };
 
-export function memberPrompt(plan: SwarmPlan, m: PlanMember, cwd: string): string {
-	const roster = plan.members
-		.filter((x) => x.role !== "monitor")
-		.map((x) => `@${x.id} (${x.role}${x.id === "coordinator" ? ", the user's session" : ""})`)
-		.join(", ");
-	const workspace =
-		m.workspace.kind === "worktree"
-			? `your own git worktree at ${cwd} on branch ${m.workspace.branch}. Commit your work there; never push or merge.`
-			: m.workspace.kind === "readonly"
-				? `a scratch checkout at ${cwd}, detached at the run's starting commit, without file-editing tools. Inspect members' branches with git (git log, git diff, git worktree list); to test a commit, run git checkout --detach <commit> there. Never edit project files.`
-				: `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files in your brief.`;
-	return [
-		`You are @${m.id}, the ${m.role} in the swarm "${plan.id}".`,
-		`Swarm goal: ${plan.goal}`,
-		`Members: ${roster}.`,
-		`Your workspace is ${workspace}`,
-		"Coordinate only through the swarm board. When you are woken, call read_board first. Post handoffs and results with post_message, saying what you did (branch and commit when relevant) and @mentioning who should act next. When your work is posted, call swarm_wait as your only tool call to park until someone mentions you. Do not poll the board in a loop.",
-		m.role === "verifier"
-			? "As verifier: when a worker posts work for you, check out or diff the named branch and commit, run the tests, then post failures to the owner or sign off to @coordinator."
-			: "When your part is ready, post a result that @mentions the verifier.",
-	].join("\n\n");
+/** Where a member works, for the {{workspace}} placeholder. */
+export function workspaceText(m: PlanMember, cwd: string): string {
+	return m.workspace.kind === "worktree"
+		? `your own git worktree at ${cwd}, on branch ${m.workspace.branch}.`
+		: m.workspace.kind === "readonly"
+			? `a scratch checkout at ${cwd}, detached at the run's starting commit, without file-editing tools. To test a commit, run git checkout --detach <sha> there. Never edit project files.`
+			: `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files you claimed.`;
+}
+
+/** Values for SWARM.md placeholders, for one member of a plan. */
+export function promptVars(plan: SwarmPlan, m: PlanMember, cwd: string, branch: string): Vars {
+	const team = plan.members.filter((x) => x.role !== "monitor");
+	const others = team.filter((x) => x.id !== m.id);
+	const ofRole = (r: PlanMember["role"]) => team.filter((x) => x.role === r).map((x) => x.id);
+	return {
+		id: m.id,
+		role: m.role,
+		n: team.length,
+		others: others.map((x) => `@${x.id} (${x.role})`).join(", "),
+		goal: plan.goal,
+		brief: m.brief,
+		workspace: workspaceText(m, cwd),
+		branch,
+		own_branch: m.workspace.branch ?? branch,
+		example: others[0]?.id ?? m.id,
+		coordinator: ofRole("coordinator")[0] ?? "coordinator",
+		verifier: ofRole("verifier")[0] ?? "coordinator",
+		workers: ofRole("worker")
+			.map((id) => `@${id}`)
+			.join(", "),
+	};
+}
+
+/** A member's appended system prompt, from the SWARM.md team, board and role sections. */
+export function memberPrompt(
+	plan: SwarmPlan,
+	m: PlanMember,
+	cwd: string,
+	prompts: SwarmPrompts,
+	branch: string,
+): string {
+	return memberSystemPrompt(prompts, m.role, promptVars(plan, m, cwd, branch));
 }
 
 export class SwarmController implements SwarmSource {
@@ -167,6 +201,17 @@ export class SwarmController implements SwarmSource {
 	private clock: () => number;
 	private coordinatorUsage: Usage = ZERO;
 	private coordinatorQueued = false;
+	private coordinatorPosts = 0;
+	private branchHead: string | undefined;
+	private deadline: number | undefined;
+	private warned = false;
+	private ending = false;
+	private endingAt: number | undefined;
+	private lastNudgeAt = 0;
+	/** The SWARM.md layer every prompt and tool description comes from. */
+	readonly prompts: SwarmPrompts;
+	/** The team's shared branch: members land work on it, and it is what the run produces. */
+	readonly branch: string;
 	results: RunResults | undefined;
 
 	constructor(private opts: ControllerOptions) {
@@ -174,6 +219,8 @@ export class SwarmController implements SwarmSource {
 		this.startedAt = this.clock();
 		this.runId = runIdFor(opts.plan, this.startedAt);
 		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
+		this.prompts = opts.prompts ?? loadPrompts(opts.cwd);
+		this.branch = `swarm/${this.runId}/main`;
 		// Branches are unique to the run, so a new run never reuses an old base or a retained worktree.
 		this.plan = {
 			...opts.plan,
@@ -187,7 +234,7 @@ export class SwarmController implements SwarmSource {
 		const roster = opts.plan.members.filter((m) => m.role !== "monitor").map((m) => m.id);
 		if (!roster.includes("coordinator")) roster.unshift("coordinator");
 		if (opts.plan.members.some((m) => m.role === "monitor")) roster.push("monitor");
-		this.board = new LocalBoard(this.runDir, roster, this.clock);
+		this.board = new LocalBoard(this.runDir, roster, this.clock, opts.policy.board ?? { wake: ["mention"] });
 		this.server = new BoardServer(this.handle);
 		this.board.subscribe((e) => this.onPost(e));
 	}
@@ -276,10 +323,20 @@ export class SwarmController implements SwarmSource {
 			throw new Error("Worktrees need a git repository; run /swarm inside one or use a shared checkout");
 		this.root = root ?? this.opts.cwd;
 		this.commit = root ? await git(root, "rev-parse", "HEAD").catch(() => undefined) : undefined;
+		if (root && this.commit) await git(root, "branch", this.branch, this.commit);
+		if (this.opts.policy.timeLimitMinutes) this.deadline = this.clock() + this.opts.policy.timeLimitMinutes * 60_000;
 		// Keep run files (board, sessions, worktrees) out of the user's git status.
 		const ignore = join(this.opts.cwd, ".pi", "swarms", ".gitignore");
 		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
-		this.board.writeJson("plan.json", { runId: this.runId, ...plan, commit: this.commit, policy: this.opts.policy });
+		this.board.writeJson("plan.json", {
+			runId: this.runId,
+			...plan,
+			commit: this.commit,
+			branch: this.branch,
+			policy: this.opts.policy,
+			prompts: { sources: this.prompts.sources, hash: this.prompts.hash },
+		});
+		writeFileSync(join(this.runDir, "tools.json"), JSON.stringify(this.prompts.tools));
 		const socket = await this.server.listen();
 
 		const spawned: Member[] = [];
@@ -315,6 +372,8 @@ export class SwarmController implements SwarmSource {
 					lastProgressAt: this.clock(),
 					recent: [],
 					cursorAtTurn: 0,
+					posts: 0,
+					reads: 0,
 				};
 				this.members.set(pm.id, m);
 				spawned.push(m);
@@ -373,7 +432,7 @@ export class SwarmController implements SwarmSource {
 			"--session-dir",
 			m.sessionDir,
 			"--append-system-prompt",
-			memberPrompt(plan, m.plan, m.cwd),
+			memberPrompt(plan, m.plan, m.cwd, this.prompts, this.branch),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.workspace.kind === "readonly" ? ["--exclude-tools", READONLY_EXCLUDED.join(",")] : []),
 		];
@@ -382,7 +441,13 @@ export class SwarmController implements SwarmSource {
 			command: pi.command,
 			args,
 			cwd: m.cwd,
-			env: { ...process.env, ...this.opts.env, PI_SWARM_SOCKET: socket, PI_SWARM_MEMBER: m.plan.id },
+			env: {
+				...process.env,
+				...this.opts.env,
+				PI_SWARM_SOCKET: socket,
+				PI_SWARM_MEMBER: m.plan.id,
+				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
+			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
 			},
@@ -415,10 +480,13 @@ export class SwarmController implements SwarmSource {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
 		if (req.op === "post") {
+			this.board.checkRules(member, req.draft.text ?? "");
 			const entry = this.board.postSync(member, req.draft);
+			m.posts++;
 			return { entry };
 		}
 		if (req.op === "read") {
+			m.reads++;
 			const since = req.since ?? this.board.cursors.get(member) ?? 0;
 			return { page: this.board.readSync(since, member, req.limit) };
 		}
@@ -441,7 +509,7 @@ export class SwarmController implements SwarmSource {
 			author.lastPostAt = e.ts;
 			if (this.stall?.member === e.from) this.clearStall();
 		}
-		for (const id of e.to) {
+		for (const id of e.wake ?? e.to) {
 			if (id === "coordinator") this.wakeCoordinator();
 			else this.wake(id);
 		}
@@ -499,7 +567,7 @@ export class SwarmController implements SwarmSource {
 			costUsd: this.coordinatorUsage.costUsd + delta.costUsd,
 		};
 		if (this.results) {
-			this.results.members.coordinator = { ...this.coordinatorUsage, wakes: 0, turns: 0, toolErrors: 0 };
+			this.results.members.coordinator = { ...this.results.members.coordinator!, ...this.coordinatorUsage };
 			this.results.totals = totals(
 				Object.values(this.results.members).map((u) => ({ usage: u }) as unknown as MemberView),
 			);
@@ -509,8 +577,52 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/** Post as the coordinator (the user's session). */
+	/** A post by the coordinator (the user's session), under the same board rules as members. */
 	post(draft: Parameters<LocalBoard["postSync"]>[1]): BoardEntry {
-		return this.board.postSync("coordinator", draft);
+		this.board.checkRules("coordinator", draft.text ?? "");
+		const entry = this.board.postSync("coordinator", draft);
+		this.coordinatorPosts++;
+		return entry;
+	}
+
+	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
+	coordinatorPrompt(): string {
+		const pm = this.plan.members.find((m) => m.role === "coordinator") ?? {
+			id: "coordinator",
+			role: "coordinator" as const,
+			workspace: { kind: "session" as const },
+			brief: "",
+		};
+		return memberPrompt(this.plan, pm, this.root || this.opts.cwd, this.prompts, this.branch);
+	}
+
+	/** Vars for a run-wide section (keep-going, time-warning, final), addressed to the coordinator. */
+	private runVars(minutes?: number): Vars {
+		const pm = this.plan.members.find((m) => m.role === "coordinator");
+		const base = pm ? promptVars(this.plan, pm, this.root, this.branch) : { branch: this.branch, goal: this.plan.goal };
+		return { ...base, ...(minutes !== undefined ? { minutes: Math.max(0, Math.round(minutes)) } : {}) };
+	}
+
+	/**
+	 * The final round: post the SWARM.md final section to every member and the coordinator and stop
+	 * nudging. The caller waits for the turns to settle, then stops the run.
+	 */
+	finalRound(): BoardEntry | undefined {
+		this.ending = true;
+		const text = section(this.prompts, "final", this.runVars());
+		if (!text) return undefined;
+		const to = this.board.roster.filter((id) => id !== "monitor");
+		return this.board.postSync("system", { kind: "system", to, text });
+	}
+
+	/** True when no member is mid-turn or queued and the coordinator is idle. */
+	idle(): boolean {
+		return (
+			!this.coordinatorBusy &&
+			!this.coordinatorQueued &&
+			this.queue.length === 0 &&
+			[...this.members.values()].every((m) => !m.turnActive && !m.queued)
+		);
 	}
 
 	// ── Wakes and turns ──────────────────────────────────────────────────────
@@ -587,7 +699,8 @@ export class SwarmController implements SwarmSource {
 	private wakeMessage(m: Member): string {
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
-		return `You were mentioned on the swarm board (${which}). Call read_board, act on it, post your result with post_message, then finish with swarm_wait.`;
+		const wake = section(this.prompts, "wake", promptVars(this.plan, m.plan, m.cwd, this.branch));
+		return [`New posts for you on the swarm board: ${which}.`, wake].filter(Boolean).join("\n\n");
 	}
 
 	private async startTurn(m: Member): Promise<void> {
@@ -712,6 +825,7 @@ export class SwarmController implements SwarmSource {
 			this.opts.rules ?? DEFAULT_RULES,
 		);
 		for (const id of finding.rewake) this.wake(id);
+		this.timedNudges(now);
 		if (finding.stall && finding.key && !this.alerted.has(finding.key)) {
 			this.alerted.add(finding.key);
 			const r = finding.stall;
@@ -724,6 +838,37 @@ export class SwarmController implements SwarmSource {
 			this.opts.onAlert?.(this.stall, entry);
 		}
 		this.emit();
+	}
+
+	/** Time warning before the deadline; keep-going for the coordinator when everyone is parked. */
+	private timedNudges(now: number): void {
+		const left = this.deadline !== undefined ? this.deadline - now : undefined;
+		// Time is up: one final round, then stop once everyone is idle or the grace period ends.
+		if (left !== undefined && left <= 0) {
+			if (!this.ending) {
+				this.finalRound();
+				this.endingAt = now;
+			} else if (this.idle() || now - (this.endingAt ?? now) >= FINAL_GRACE_MS) {
+				void this.stop("Time limit reached");
+			}
+			return;
+		}
+		if (this.ending) return;
+		const to = this.board.roster.filter((id) => id !== "monitor");
+		if (left !== undefined && !this.warned && left <= this.opts.policy.warnMinutes * 60_000) {
+			this.warned = true;
+			const text = section(this.prompts, "time-warning", this.runVars(left / 60_000));
+			if (text) this.board.postSync("system", { kind: "system", to, text });
+			return;
+		}
+		if (!this.opts.policy.keepGoing || (left !== undefined && left <= 0)) return;
+		// Everyone parked for a full monitor interval: send the coordinator back to work.
+		const quietFor = Math.min(now - this.lastNudgeAt, now - (this.board.entries.at(-1)?.ts ?? now));
+		if (!this.idle() || quietFor < (this.opts.monitorIntervalMs ?? 30_000)) return;
+		const text = section(this.prompts, "keep-going", this.runVars(left !== undefined ? left / 60_000 : undefined));
+		if (!text) return;
+		this.lastNudgeAt = now;
+		this.board.postSync("system", { kind: "system", to: ["coordinator"], text });
 	}
 
 	private clearStall(): void {
@@ -820,8 +965,8 @@ export class SwarmController implements SwarmSource {
 		return this.shutdown("done", summary);
 	}
 
-	async stop(): Promise<RunResults> {
-		return this.shutdown("stopped");
+	async stop(summary?: string): Promise<RunResults> {
+		return this.shutdown("stopped", summary);
 	}
 
 	private async shutdown(outcome: RunResults["outcome"], summary?: string): Promise<RunResults> {
@@ -839,6 +984,7 @@ export class SwarmController implements SwarmSource {
 		await this.server.close();
 		const trees = ms.flatMap((m) => (m.worktree ? [m.worktree] : []));
 		const cleaned = trees.length ? await cleanupWorktrees(this.root, trees) : { removed: [], kept: [] };
+		if (this.commit) this.branchHead = await git(this.root, "rev-parse", this.branch).catch(() => undefined);
 		this.phase = outcome === "done" ? "done" : "stopped";
 		this.stall = undefined;
 		this.board.postSync("system", {
@@ -877,9 +1023,24 @@ export class SwarmController implements SwarmSource {
 		const model = this.plan.model;
 		const members: RunResults["members"] = {};
 		for (const m of this.members.values()) {
-			members[m.plan.id] = { ...m.usage, wakes: m.wakes, turns: m.turns, toolErrors: m.toolErrors };
+			members[m.plan.id] = {
+				...m.usage,
+				wakes: m.wakes,
+				turns: m.turns,
+				toolErrors: m.toolErrors,
+				posts: m.posts,
+				reads: m.reads,
+			};
 		}
-		members.coordinator = { ...this.coordinatorUsage, wakes: 0, turns: 0, toolErrors: 0 };
+		const silent = [...this.members.values()].filter((m) => m.posts === 0).map((m) => m.plan.id);
+		members.coordinator = {
+			...this.coordinatorUsage,
+			wakes: 0,
+			turns: 0,
+			toolErrors: 0,
+			posts: this.coordinatorPosts,
+			reads: 0,
+		};
 		const results: RunResults = {
 			runId: this.runId,
 			swarm: this.plan.id,
@@ -897,6 +1058,9 @@ export class SwarmController implements SwarmSource {
 			members,
 			totals: totals(Object.values(members).map((u) => ({ usage: u }) as unknown as MemberView)),
 			posts: this.board.entries.length,
+			silent,
+			branch: { name: this.branch, ...(this.branchHead ? { commit: this.branchHead } : {}) },
+			prompts: { sources: this.prompts.sources, hash: this.prompts.hash },
 			stalls: this.stalls,
 			worktrees: {
 				removed: cleaned.removed.map((w) => w.path),
