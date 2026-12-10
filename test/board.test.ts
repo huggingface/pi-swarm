@@ -63,8 +63,18 @@ describe("LocalBoard", () => {
 		expect(board.unreadFor("worker-1")).toEqual([1, 3]);
 		expect(board.readSync(0, "worker-1", 2).last).toBe(2);
 		expect(board.unreadFor("worker-1")).toEqual([3]);
-		board.postSync("worker-1", { text: "ack" });
+		board.readSync(2, "worker-1");
 		expect(board.unreadFor("worker-1")).toEqual([]);
+	});
+
+	it("keeps a mention unread when the member posts without reading it", () => {
+		const board = new LocalBoard(tmp(), ROSTER);
+		board.postSync("coordinator", { to: ["worker-1"], text: "brief" });
+		board.readSync(0, "worker-1");
+		// A new mention lands while worker-1 works; worker-1 then posts its result without reading.
+		const late = board.postSync("verifier", { text: "@worker-1 also handle u64" });
+		board.postSync("worker-1", { text: "Done, @verifier please check" });
+		expect(board.unreadFor("worker-1")).toEqual([late.seq]);
 	});
 
 	it("notifies subscribers of each post", () => {

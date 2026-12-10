@@ -251,6 +251,33 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
+	it("a mention between read_board and post_message is not lost when the member parks", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) {
+				// The verifier mentions worker-1 after its read; worker-1 posts its result without reading.
+				c.board.postSync("verifier", { text: "@worker-1 also handle u64" });
+				return { tool: "post_message", args: { text: "Reader done, @verifier" } };
+			}
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 3), 30_000, "second park");
+			const handed = mine().find((r) => r.member === "worker-1" && r.step === 3)!;
+			expect(JSON.stringify(handed.messages.at(-1))).toContain("also handle u64");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();
 		const c = controller(cwd, { budgetUsd: 0.000001 });

@@ -80,8 +80,8 @@ export class LocalBoard implements BoardBackend {
 		entry.to = this.recipients(entry);
 		appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
 		this.entries.push(entry);
-		// Writing a post means you have read everything before it.
-		if (this.roster.includes(author)) this.markRead(author, entry.seq);
+		// Posting does not advance the author's read cursor: a mention that arrived after its last
+		// read must stay unread until it is read or delivered.
 		for (const l of this.listeners) l(entry);
 		return entry;
 	}
