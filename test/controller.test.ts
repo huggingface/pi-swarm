@@ -208,7 +208,7 @@ describe("SwarmController with real Pi children", () => {
 			if (existsSync(wt)) writeFileSync(join(wt, "draft.py"), "x = 1\n");
 			const results = await c.finish("All done");
 			expect(results.outcome).toBe("done");
-			expect(results.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
+			expect(results?.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
 			expect(readFileSync(join(wt, "draft.py"), "utf8")).toBe("x = 1\n");
 		}
 		const saved = JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"));
@@ -294,6 +294,7 @@ describe("SwarmController with real Pi children", () => {
 		const c = controller(cwd);
 		const from = stub.requests.length;
 		const mine = () => stub.requests.slice(from);
+		let results: Awaited<ReturnType<typeof c.stop>> | undefined;
 		hook = (r) => {
 			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
 			if (r.member !== "verifier") return undefined;
@@ -315,10 +316,11 @@ describe("SwarmController with real Pi children", () => {
 			expect(execFileSync("git", ["status", "--porcelain"], { cwd }).toString()).toBe("");
 		} finally {
 			hook = undefined;
+			// Shut down even when an assertion above fails, so no Pi child or socket outlives the test.
+			results = await c.stop();
 		}
 		// The verifier's untracked file makes its scratch checkout dirty: teardown keeps it.
-		const results = await c.stop();
-		expect(results.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
+		expect(results?.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
 		expect(readFileSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"), "utf8")).toBe("x\n");
 	}, 90_000);
 
