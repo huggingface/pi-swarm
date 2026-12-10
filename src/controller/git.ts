@@ -24,6 +24,8 @@ export interface Worktree {
 	member: string;
 	branch: string;
 	path: string;
+	/** A detached scratch checkout for a read-only member: removed even when dirty. */
+	scratch?: boolean;
 }
 
 /** Add a worktree on a new branch from the current HEAD. Branch names are unique per run. */
@@ -31,6 +33,13 @@ export async function addWorktree(root: string, runDir: string, member: string, 
 	const path = join(runDir, "worktrees", member);
 	await git(root, "worktree", "add", "-b", branch, path, "HEAD");
 	return { member, branch, path };
+}
+
+/** A detached checkout of HEAD for a read-only member, so its commands never touch the user's checkout. */
+export async function addScratchWorktree(root: string, runDir: string, member: string): Promise<Worktree> {
+	const path = join(runDir, "worktrees", member);
+	await git(root, "worktree", "add", "--detach", path, "HEAD");
+	return { member, branch: "", path, scratch: true };
 }
 
 export async function isDirty(path: string): Promise<boolean> {
@@ -48,6 +57,11 @@ export async function cleanupWorktrees(root: string, trees: Worktree[]): Promise
 	for (const wt of trees) {
 		if (!existsSync(wt.path)) continue;
 		try {
+			if (wt.scratch) {
+				await git(root, "worktree", "remove", "--force", wt.path);
+				out.removed.push(wt);
+				continue;
+			}
 			if (await isDirty(wt.path)) {
 				out.kept.push({ worktree: wt, reason: "uncommitted changes" });
 				continue;

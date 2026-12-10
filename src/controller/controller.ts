@@ -2,6 +2,7 @@
 // owns the board, wakes members on @mentions, and keeps turns within the policy's limits.
 // The coordinator is the user's own Pi session; its mentions are handed to the extension.
 import { randomBytes } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type BoardHandler, BoardServer } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
@@ -21,7 +22,7 @@ import {
 	totals,
 	type Usage,
 } from "../types.ts";
-import { addWorktree, cleanupWorktrees, git, repoRoot, type Worktree } from "./git.ts";
+import { addScratchWorktree, addWorktree, cleanupWorktrees, git, repoRoot, type Worktree } from "./git.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 
@@ -99,6 +100,9 @@ export interface RunResults {
 	worktrees: { removed: string[]; kept: { path: string; reason: string }[] };
 }
 
+/** Pi tools a read-only member never gets: file edits, and codemode, which can call them. */
+export const READONLY_EXCLUDED = ["edit", "write", "codemode"];
+
 const ZERO: Usage = { input: 0, output: 0, costUsd: 0 };
 const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
 
@@ -118,7 +122,7 @@ export function memberPrompt(plan: SwarmPlan, m: PlanMember, cwd: string): strin
 		m.workspace.kind === "worktree"
 			? `your own git worktree at ${cwd} on branch ${m.workspace.branch}. Commit your work there; never push or merge.`
 			: m.workspace.kind === "readonly"
-				? `the main checkout at ${cwd}, read-only. Inspect other members' branches with git (git log, git diff, git worktree list) and run tests, but do not edit files.`
+				? `a scratch checkout at ${cwd}, detached at the run's starting commit, without file-editing tools. Inspect members' branches with git (git log, git diff, git worktree list); to test a commit, run git checkout --detach <commit> there. Never edit project files.`
 				: `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files in your brief.`;
 	return [
 		`You are @${m.id}, the ${m.role} in the swarm "${plan.id}".`,
@@ -259,11 +263,14 @@ export class SwarmController implements SwarmSource {
 	async start(): Promise<void> {
 		const plan = this.plan;
 		const root = await repoRoot(this.opts.cwd);
-		const needsGit = plan.members.some((m) => m.workspace.kind === "worktree");
+		const needsGit = plan.members.some((m) => m.workspace.kind === "worktree" || m.workspace.kind === "readonly");
 		if (needsGit && !root)
 			throw new Error("Worktrees need a git repository; run /swarm inside one or use a shared checkout");
 		this.root = root ?? this.opts.cwd;
 		this.commit = root ? await git(root, "rev-parse", "HEAD").catch(() => undefined) : undefined;
+		// Keep run files (board, sessions, worktrees) out of the user's git status.
+		const ignore = join(this.opts.cwd, ".pi", "swarms", ".gitignore");
+		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
 		this.board.writeJson("plan.json", { runId: this.runId, ...plan, commit: this.commit, policy: this.opts.policy });
 		const socket = await this.server.listen();
 
@@ -274,6 +281,9 @@ export class SwarmController implements SwarmSource {
 				let worktree: Worktree | undefined;
 				if (pm.workspace.kind === "worktree") {
 					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch!);
+					cwd = worktree.path;
+				} else if (pm.workspace.kind === "readonly" && root) {
+					worktree = await addScratchWorktree(this.root, this.runDir, pm.id);
 					cwd = worktree.path;
 				}
 				const m: Member = {
@@ -356,6 +366,8 @@ export class SwarmController implements SwarmSource {
 			m.sessionDir,
 			"--append-system-prompt",
 			memberPrompt(plan, m.plan, m.cwd),
+			// Read-only members cannot edit files; their commands run in a scratch checkout.
+			...(m.plan.workspace.kind === "readonly" ? ["--exclude-tools", READONLY_EXCLUDED.join(",")] : []),
 		];
 		const gen = m.generation;
 		const child = new RpcChild({

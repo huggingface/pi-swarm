@@ -278,6 +278,36 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
+	it("a read-only verifier cannot write files or change the user's checkout", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.step === 0) return { tool: "write", args: { path: join(cwd, "hacked.txt"), content: "x" } };
+			if (r.step === 1) return { tool: "bash", args: { command: "echo x > scratch.txt" } };
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 2), 30_000, "verifier done");
+			const after = mine().find((r) => r.member === "verifier" && r.step === 1)!;
+			const writeResult = JSON.stringify(after.messages.at(-1));
+			expect(writeResult).toMatch(/write/i);
+			expect(writeResult).not.toMatch(/Successfully/);
+			expect(existsSync(join(cwd, "hacked.txt"))).toBe(false);
+			// bash runs in the scratch checkout, not the user's.
+			expect(existsSync(join(cwd, "scratch.txt"))).toBe(false);
+			expect(existsSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"))).toBe(true);
+			expect(execFileSync("git", ["status", "--porcelain"], { cwd }).toString()).toBe("");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();
 		const c = controller(cwd, { budgetUsd: 0.000001 });
@@ -287,7 +317,8 @@ describe("SwarmController with real Pi children", () => {
 		expect(c.snapshot().members.every((m) => m.wakes === 0)).toBe(true);
 		const results = await c.stop();
 		expect(results.outcome).toBe("stopped");
-		expect(results.worktrees.removed).toHaveLength(1);
+		// worker-1's clean worktree and the verifier's scratch checkout.
+		expect(results.worktrees.removed).toHaveLength(2);
 		const branch = c.plan.members.find((m) => m.id === "worker-1")!.workspace.branch!;
 		expect(branch).toBe(`swarm/${c.runId}/worker-1`);
 		expect(execFileSync("git", ["branch", "--list", branch], { cwd }).toString()).toContain(branch);
