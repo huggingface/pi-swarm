@@ -96,7 +96,7 @@ function controller(
 	mentions: BoardEntry[] = [],
 	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
 ) {
-	return new SwarmController({
+	const c: SwarmController = new SwarmController({
 		cwd,
 		plan: plan(),
 		policy: { ...DEFAULT_POLICY, ...policy },
@@ -106,9 +106,12 @@ function controller(
 		monitorIntervalMs: 60_000,
 		onCoordinatorMention: (e, o) => {
 			mentions.push(...e);
-			onMention?.(e, o);
+			if (onMention) onMention(e, o);
+			// No session here: without a custom handler, an admitted coordinator turn settles at once.
+			else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
 		},
 	});
+	return c;
 }
 
 beforeAll(async () => {
