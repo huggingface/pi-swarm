@@ -11,6 +11,7 @@ import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
 import {
+	addUsage,
 	type BoardEntry,
 	fullModelId,
 	type MemberId,
@@ -22,6 +23,7 @@ import {
 	type SwarmSnapshot,
 	totals,
 	type Usage,
+	ZERO_USAGE,
 } from "../types.ts";
 import { addScratchWorktree, addWorktree, cleanupWorktrees, git, repoRoot, type Worktree } from "./git.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
@@ -31,6 +33,11 @@ export interface ControllerOptions {
 	cwd: string;
 	plan: SwarmPlan;
 	policy: SwarmPolicy;
+	/**
+	 * The coordinator's usage since the run started, from its session (compaction included), in place of
+	 * the sum of the responses passed to recordCoordinatorUsage.
+	 */
+	coordinatorUsage?: () => Usage;
 	/** How to run Pi: the executable and leading arguments (e.g. node and Pi's cli.js), or one per member. */
 	pi: PiCommand | ((member: PlanMember) => PiCommand);
 	/** Path to src/member.ts, loaded into every child. */
@@ -121,7 +128,7 @@ export interface RunResults {
 /** Pi tools a read-only member never gets: file edits, and codemode, which can call them. */
 export const READONLY_EXCLUDED = ["edit", "write", "codemode"];
 
-const ZERO: Usage = { input: 0, output: 0, costUsd: 0 };
+const ZERO = ZERO_USAGE;
 const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
 
 export const runIdFor = (plan: SwarmPlan, now: number): string => {
@@ -261,7 +268,7 @@ export class SwarmController implements SwarmSource {
 					...base,
 					state: this.coordinatorBusy ? "working" : "waiting",
 					activity: this.coordinatorBusy ? "this session · working" : "this session · parked until you or an @mention",
-					usage: this.coordinatorUsage,
+					usage: this.coordinator(),
 					contextTokens: 0,
 				};
 			}
@@ -557,15 +564,19 @@ export class SwarmController implements SwarmSource {
 		this.emit();
 	}
 
-	/** Usage of a completed coordinator response. Updates results.json if the run already ended. */
+	/** The coordinator's usage in this run: its session totals when known, else the reported responses. */
+	private coordinator(): Usage {
+		return this.opts.coordinatorUsage?.() ?? this.coordinatorUsage;
+	}
+
+	/**
+	 * Usage of a completed coordinator response. With `coordinatorUsage` set, its totals replace the
+	 * running sum; either way results.json is rewritten if the run already ended.
+	 */
 	recordCoordinatorUsage(delta: Usage): void {
-		this.coordinatorUsage = {
-			input: this.coordinatorUsage.input + delta.input,
-			output: this.coordinatorUsage.output + delta.output,
-			costUsd: this.coordinatorUsage.costUsd + delta.costUsd,
-		};
+		this.coordinatorUsage = addUsage(this.coordinatorUsage, delta);
 		if (this.results) {
-			this.results.members.coordinator = { ...this.results.members.coordinator!, ...this.coordinatorUsage };
+			this.results.members.coordinator = { ...this.results.members.coordinator!, ...this.coordinator() };
 			this.results.totals = totals(
 				Object.values(this.results.members).map((u) => ({ usage: u }) as unknown as MemberView),
 			);
@@ -644,7 +655,7 @@ export class SwarmController implements SwarmSource {
 	spent(): number {
 		return (
 			totals([...this.members.values()].map((m) => ({ usage: m.usage }) as MemberView)).costUsd +
-			this.coordinatorUsage.costUsd
+			this.coordinator().costUsd
 		);
 	}
 
@@ -778,11 +789,7 @@ export class SwarmController implements SwarmSource {
 		try {
 			const s = await m.child!.stats();
 			const before = m.usage.costUsd;
-			m.usage = {
-				input: m.baseUsage.input + s.tokens.input + s.tokens.cacheRead,
-				output: m.baseUsage.output + s.tokens.output,
-				costUsd: m.baseUsage.costUsd + s.cost,
-			};
+			m.usage = addUsage(m.baseUsage, { ...s.tokens, costUsd: s.cost });
 			this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - before);
 			m.contextTokens = s.contextUsage?.tokens ?? m.contextTokens;
 		} catch {
@@ -1032,7 +1039,7 @@ export class SwarmController implements SwarmSource {
 		}
 		const silent = [...this.members.values()].filter((m) => m.posts === 0).map((m) => m.plan.id);
 		members.coordinator = {
-			...this.coordinatorUsage,
+			...this.coordinator(),
 			wakes: 0,
 			turns: 0,
 			toolErrors: 0,

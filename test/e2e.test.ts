@@ -142,16 +142,20 @@ describe("end to end in real Pi", () => {
 			expect(stub.count("verifier")).toBe(3);
 			// The coordinator planned (2 requests) and finished after the verifier's mention (2 requests).
 			expect(stub.count("coordinator")).toBe(4);
-			// Exact cost: every stub reply is 1000 in / 100 out at $0.06 / $1.96 per M = $0.000256.
+			// Exact cost: every stub reply has 1000 prompt tokens (400 cache reads, 100 cache writes, 500
+			// uncached) and 100 out, at $0.06 / $0.03 / $0.12 / $1.96 per M = $0.00025.
 			// The coordinator's planning turn and the turn that called swarm_finish (whose last reply
 			// lands after results.json is first written) are both counted.
-			const PER = 0.000256;
+			const PER = 0.00025;
 			const final = results();
 			expect(final.members.coordinator.costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.members["worker-1"].costUsd).toBeCloseTo(3 * PER, 9);
 			expect(final.members.verifier.costUsd).toBeCloseTo(3 * PER, 9);
 			expect(final.totals.costUsd).toBeCloseTo(10 * PER, 9);
-			expect(final.members.coordinator.input).toBe(4000);
+			// Every token category, for the coordinator (from its session) and the members (from their stats).
+			expect(final.members.coordinator).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
+			expect(final.members["worker-1"]).toMatchObject({ input: 1500, cacheRead: 1200, cacheWrite: 300, output: 300 });
+			expect(final.totals).toMatchObject({ input: 5000, cacheRead: 4000, cacheWrite: 1000, output: 1000 });
 		} finally {
 			child.stdin.end();
 			child.kill("SIGTERM");

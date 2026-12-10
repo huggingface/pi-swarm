@@ -109,7 +109,7 @@ export class StubModel {
 				chunk({}, "stop");
 			}
 			res.write(
-				`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } })}\n\n`,
+				`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100, prompt_tokens_details: { cached_tokens: 400, cache_write_tokens: 100 } } })}\n\n`,
 			);
 			res.end("data: [DONE]\n\n");
 		}
@@ -142,7 +142,7 @@ export function stubAgentEnv(home: string, url: string): Record<string, string> 
 							input: ["text"],
 							contextWindow: 262144,
 							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							cost: { input: 0.06, output: 1.96, cacheRead: 0.03, cacheWrite: 0.12 },
 						},
 					],
 				},

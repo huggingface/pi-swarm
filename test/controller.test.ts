@@ -145,7 +145,7 @@ beforeAll(async () => {
 							input: ["text"],
 							contextWindow: 262144,
 							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							cost: { input: 0.06, output: 1.96, cacheRead: 0.03, cacheWrite: 0.12 },
 						},
 					],
 				},

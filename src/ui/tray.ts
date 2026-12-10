@@ -1,6 +1,6 @@
 // 7b: the status tray above the editor, and the footer status.
 import type { SwarmPolicy } from "../policy.ts";
-import type { MemberView, SwarmSnapshot } from "../types.ts";
+import { type MemberView, promptTokens, type SwarmSnapshot } from "../types.ts";
 import {
 	ago,
 	cell,
@@ -82,7 +82,9 @@ function memberRow(kit: RenderKit, snap: SwarmSnapshot, m: MemberView, width: nu
 			: `read #${m.readCursor} · no posts yet`;
 	const cols = [`  ${dot(t, m.state, m.flagged)} ${cell(m.id, 10)} ${stateText(t, m.state, 8, m.flagged)}`];
 	if (!narrow) {
-		cols.push(t.fg("dim", "↑") + lpad(tokens(m.usage.input), 5) + t.fg("dim", " ↓") + lpad(tokens(m.usage.output), 5));
+		cols.push(
+			t.fg("dim", "↑") + lpad(tokens(promptTokens(m.usage)), 5) + t.fg("dim", " ↓") + lpad(tokens(m.usage.output), 5),
+		);
 		cols.push(lpad(usd(m.usage.costUsd), 7));
 	}
 	cols.push(t.fg("dim", "ctx ") + lpad(tokens(m.contextTokens), 5));

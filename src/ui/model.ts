@@ -1,6 +1,6 @@
 // The hosted-model line that replaces the mocks' local slot columns.
 import type { SwarmPolicy } from "../policy.ts";
-import { fullModelId, type HostedModel, type SwarmSnapshot, totals } from "../types.ts";
+import { fullModelId, type HostedModel, promptTokens, type SwarmSnapshot, totals } from "../types.ts";
 import { clip, type Th, tokens, usd } from "./format.ts";
 
 export function routeLabel(m: HostedModel): string {
@@ -16,7 +16,7 @@ export function modelLine(t: Th, snap: SwarmSnapshot, policy: SwarmPolicy, width
 		fullModelId(m),
 		routeLabel(m),
 		`≤${policy.maxActiveTurns} turns at once`,
-		`↑${tokens(u.input)} ↓${tokens(u.output)}`,
+		`↑${tokens(promptTokens(u))} ↓${tokens(u.output)}`,
 		spend,
 	];
 	return clip(t.fg("dim", parts.join(" · ")), width);

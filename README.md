@@ -81,7 +81,7 @@ To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md
 5. The rule-based monitor checks every 30 s, retries missed wakes and alerts once per blocker (silent member others wait on, repeated failing tool call, mention left unread, nobody runnable). Triage can deliver unread posts, nudge, compact, or replace the member from its brief.
 6. `swarm_finish` or `/swarm stop` ends the run. Clean worktrees are removed, and dirty ones and all branches are kept.
 
-Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens, cost, wakes, posts, reads, tool errors, silent members, stalls, the shared branch's commit, the SWARM.md files used, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
+Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens in Pi's categories (input, cache reads, cache writes, output; the coordinator's from its session, compaction included), cost, wakes, posts, reads, tool errors, silent members, stalls, the shared branch's commit, the SWARM.md files used, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
 
 ## Screens
 

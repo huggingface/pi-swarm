@@ -1,7 +1,7 @@
 // 7c: the full-screen board overlay with roster, posts and the selected message.
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SwarmPolicy } from "../policy.ts";
-import { type BoardEntry, fullModelId, type MemberView, type SwarmSnapshot } from "../types.ts";
+import { type BoardEntry, fullModelId, type MemberView, promptTokens, type SwarmSnapshot } from "../types.ts";
 import {
 	cell,
 	clip,
@@ -266,7 +266,7 @@ export class BoardView {
 				const tok =
 					m.role === "monitor"
 						? t.fg("dim", cell("0 model calls", 14))
-						: cell(`↑${tokens(m.usage.input)} ↓${tokens(m.usage.output)}`, 14);
+						: cell(`↑${tokens(promptTokens(m.usage))} ↓${tokens(m.usage.output)}`, 14);
 				const cost = m.role === "monitor" ? t.fg("dim", lpad("–", 8)) : lpad(usd(m.usage.costUsd), 8);
 				line = ` ${cursor} ${dot(t, m.state, m.flagged)} ${name}${stateText(t, m.state, 10, m.flagged)}${tok}${cost}  ${ctx}  ${cell(read, 6)}${cell(post, 6)}${now}`;
 			}

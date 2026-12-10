@@ -20,6 +20,8 @@ const at = (h: number, m: number, s = 0) => new Date(2026, 11, 10, h, m, s).getT
 const STARTED = at(14, 1, 20);
 
 const usage = (model: HostedModel, input: number, output: number): Usage => ({
+	cacheRead: 0,
+	cacheWrite: 0,
 	input,
 	output,
 	costUsd: (input * model.price.input + output * model.price.output) / 1e6,

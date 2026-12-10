@@ -15,7 +15,19 @@ import { formatEntry, formatPage } from "./member.ts";
 import { buildPlan, hostedModelFrom, type PlanInput, planningPrompt, type SessionModel } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import type { BoardEntry, MemberId, StallReport, SwarmPlan, SwarmSnapshot, Usage } from "./types.ts";
+import {
+	addUsage,
+	type BoardEntry,
+	fromPiUsage,
+	type MemberId,
+	type PiUsage,
+	type StallReport,
+	type SwarmPlan,
+	type SwarmSnapshot,
+	sessionUsage,
+	type Usage,
+	ZERO_USAGE,
+} from "./types.ts";
 import { BoardView } from "./ui/board.ts";
 import { defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
@@ -73,7 +85,10 @@ export interface LiveSwarm extends SwarmSource {
 }
 
 export type SwarmFactory = (
-	opts: Pick<ControllerOptions, "cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice">,
+	opts: Pick<
+		ControllerOptions,
+		"cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice" | "coordinatorUsage"
+	>,
 ) => LiveSwarm;
 
 /** How to launch Pi for members: the running Pi's own runtime and CLI script. */
@@ -116,7 +131,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The user's session is the coordinator. Its activity is tracked whether or not a swarm runs,
 		// because swarm_plan starts the swarm in the middle of a coordinator turn.
 		let coordinatorActive = false;
-		let turnUsage: Usage = { input: 0, output: 0, costUsd: 0 };
+		let turnUsage: Usage = ZERO_USAGE;
+		// The coordinator session's usage when its current turn started: a run started mid-turn counts
+		// the turn from there.
+		let turnBase: Usage = ZERO_USAGE;
 		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
 		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
 		let usageTarget: LiveSwarm | undefined;
@@ -194,30 +212,29 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
-		pi.on("agent_start", () => {
+		pi.on("agent_start", (_event, ctx) => {
 			coordinatorActive = true;
-			turnUsage = { input: 0, output: 0, costUsd: 0 };
+			turnUsage = ZERO_USAGE;
+			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			usageTarget?.setCoordinatorBusy(true);
 		});
 		pi.on("message_end", (event) => {
-			const msg = (
-				event as { message?: { role?: string; usage?: { input?: number; output?: number; cost?: { total?: number } } } }
-			).message;
+			const msg = (event as { message?: { role?: string; usage?: PiUsage } }).message;
 			if (msg?.role !== "assistant" || !msg.usage) return;
-			const delta: Usage = {
-				input: msg.usage.input ?? 0,
-				output: msg.usage.output ?? 0,
-				costUsd: msg.usage.cost?.total ?? 0,
-			};
-			turnUsage = {
-				input: turnUsage.input + delta.input,
-				output: turnUsage.output + delta.output,
-				costUsd: turnUsage.costUsd + delta.costUsd,
-			};
+			const delta = fromPiUsage(msg.usage);
+			turnUsage = addUsage(turnUsage, delta);
+			usageTarget?.recordCoordinatorUsage(delta);
+		});
+		// Compaction is charged too (its usage is in the session, which results.json reads).
+		pi.on("session_compact", (event) => {
+			const delta = fromPiUsage((event.compactionEntry as { usage?: PiUsage }).usage);
+			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
 		});
 		pi.on("agent_settled", () => {
 			coordinatorActive = false;
+			// The turn's entries are all in the session now: refresh a finished run's results.
+			usageTarget?.recordCoordinatorUsage(ZERO_USAGE);
 			usageTarget?.setCoordinatorBusy(false);
 			if (!running()) usageTarget = undefined;
 		});
@@ -324,6 +341,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
 		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
+			const runBase = coordinatorActive ? turnBase : sessionUsage(ctx.sessionManager.getEntries());
 			const swarm = factory({
 				cwd: ctx.cwd,
 				plan,
@@ -331,6 +349,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				onCoordinatorMention: onMention,
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
+				coordinatorUsage: () => addUsage(sessionUsage(ctx.sessionManager.getEntries()), runBase, -1),
 			});
 			fixture.clear();
 			live = swarm;
