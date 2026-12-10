@@ -3,7 +3,7 @@
 // the verifier's mention wakes the coordinator, and swarm_finish writes results.json.
 // Every model call goes to a scripted stub on localhost.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -35,10 +35,13 @@ const script: Script = (r) => {
 		return { text: "ok" };
 	}
 	if (r.step === 0) return { tool: "read_board" };
-	if (r.step === 1 && r.turn === 0) {
-		return r.member === "worker-1"
-			? { tool: "post_message", args: { text: "reader.py ready on swarm/worker-1, @verifier", kind: "result" } }
-			: { tool: "post_message", args: { text: "Tests pass. @coordinator signed off." } };
+	const seen = JSON.stringify(r.messages);
+	if (r.member === "worker-1" && r.step === 1 && r.turn === 0) {
+		return { tool: "post_message", args: { text: "reader.py ready on swarm/worker-1, @verifier", kind: "result" } };
+	}
+	// The verifier signs off only once it has read the worker's result.
+	if (r.member === "verifier" && r.step === 1 && seen.includes("reader.py ready") && !seen.includes("signed off")) {
+		return { tool: "post_message", args: { text: "Tests pass. @coordinator signed off." } };
 	}
 	return { tool: "swarm_wait" };
 };
@@ -56,6 +59,11 @@ describe("end to end in real Pi", () => {
 		writeFileSync(join(cwd, "README.md"), "hi\n");
 		g("add", ".");
 		g("commit", "-qm", "init");
+		// One turn at a time makes the schedule deterministic, so request counts and cost are exact:
+		// planning turn → worker-1 (brief, posts result) → verifier (brief + result in one read, signs
+		// off) → coordinator (finishes). Concurrent late handoffs are covered in controller.test.ts.
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
 
 		const child = spawn(
 			process.execPath,
