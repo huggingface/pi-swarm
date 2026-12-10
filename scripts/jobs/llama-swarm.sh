@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
 # The llama.cpp leg of the Qwen3.8-27B campaign, as one HF Job on one GPU.
-# Runs in ghcr.io/ggml-org/llama.cpp:server-cuda. It serves the GGUF with llama-server, installs
-# Node and Pi, runs the smoke matrix and the gguf-peek end-to-end run against it, and writes
-# everything to $OUT. See docs/llama-cpp.md for the launch command.
+# Runs in ghcr.io/ggml-org/llama.cpp:server-cuda, which has /app/llama-server and python3 but no
+# git, Node or npm: the script installs git and Node 22. It serves the GGUF with llama-server, runs
+# the campaign steps against it, and writes everything to $OUT. See docs/llama-cpp.md.
 #
 # Inputs (env): SRC (read-only pi-swarm checkout, default /src), OUT (writable, default /out),
-# GGUF (default unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M), TRIALS (10), CTX (262144 tokens shared by
-# SLOTS=4 parallel slots), USD_PER_HOUR (the flavor's price, 2.50 for a100-large),
-# E2E_TIMEOUT_MIN (45), PI_SWARM_COMMIT (the exported commit, recorded in results).
+# STEPS (comma-separated, default smoke,race,e2e), GGUF (default unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M),
+# TRIALS (10), RACE_MINUTES (60), RACE_WORKERS (3), CTX (327680 tokens shared by SLOTS=5 parallel
+# slots, 64k each), USD_PER_HOUR (the flavor's price, 2.50 for a100-large), E2E_TIMEOUT_MIN (45),
+# PI_SWARM_COMMIT (the exported commit, recorded in results).
 # HF_TOKEN is optional (rate limits only; the GGUF repo is public).
 set -euo pipefail
 
 SRC=${SRC:-/src}
 OUT=${OUT:-/out}
 GGUF=${GGUF:-unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M}
+STEPS=${STEPS:-smoke,race,e2e}
 TRIALS=${TRIALS:-10}
-CTX=${CTX:-262144}
-SLOTS=${SLOTS:-4}
+RACE_MINUTES=${RACE_MINUTES:-60}
+RACE_WORKERS=${RACE_WORKERS:-3}
+CTX=${CTX:-327680}
+SLOTS=${SLOTS:-5}
 USD_PER_HOUR=${USD_PER_HOUR:-2.50}
 E2E_TIMEOUT_MIN=${E2E_TIMEOUT_MIN:-45}
 NODE_VERSION=22.19.0
@@ -64,12 +68,24 @@ nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv | tee "$RUN/gp
 READY=$(date +%s)
 
 TS="node --experimental-transform-types --no-warnings"
-step "smoke: $TRIALS trials"
-$TS bench/smoke.ts --provider llamacpp --model qwen3.8-27b --trials "$TRIALS" --out "$RUN" \
-	--usd-per-hour "$USD_PER_HOUR" || step "smoke exited with $?"
-step "end to end: gguf-peek"
-$TS bench/e2e.ts --provider llamacpp --model qwen3.8-27b --out "$RUN" --timeout "$E2E_TIMEOUT_MIN" \
-	--python /opt/venv/bin/python --usd-per-hour "$USD_PER_HOUR" || step "e2e exited with $?"
+LLAMA=(--provider llamacpp --model qwen3.8-27b --usd-per-hour "$USD_PER_HOUR")
+has() { [[ ",$STEPS," == *",$1,"* ]]; }
+if has smoke; then
+	step "smoke: $TRIALS trials"
+	$TS bench/smoke.ts "${LLAMA[@]}" --trials "$TRIALS" --out "$RUN" || step "smoke exited with $?"
+fi
+if has race; then
+	for mode in solo swarm; do
+		step "race: $mode, $RACE_MINUTES min"
+		$TS bench/race.ts "${LLAMA[@]}" --mode "$mode" --task coreutils --minutes "$RACE_MINUTES" \
+			--workers "$RACE_WORKERS" --out "$RUN" || step "race $mode exited with $?"
+	done
+fi
+if has e2e; then
+	step "end to end: gguf-peek"
+	$TS bench/e2e.ts "${LLAMA[@]}" --out "$RUN" --timeout "$E2E_TIMEOUT_MIN" --python /opt/venv/bin/python ||
+		step "e2e exited with $?"
+fi
 
 END=$(date +%s)
 cat >"$RUN/job.json" <<EOF

@@ -1,0 +1,59 @@
+{
+	"trial": 8,
+	"outcome": "transport_error",
+	"checks": {
+		"briefHandled": true,
+		"boardRead": true,
+		"quietWhileParked": true,
+		"oneWakeForRepeat": true,
+		"noFalseWakes": true,
+		"parkedWithSwarmWait": true
+	},
+	"model": "Qwen/Qwen3.8-27B:cerebras",
+	"provider": "huggingface",
+	"wallMs": 38875,
+	"requests": {
+		"worker-1": 8,
+		"verifier": 5
+	},
+	"turns": 4,
+	"toolCalls": 12,
+	"expectedCalls": 12,
+	"malformed": 0,
+	"missingWait": 0,
+	"toolErrors": [],
+	"transportErrors": [
+		{
+			"member": "worker-1",
+			"error": "429: {\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"qwen/qwen3.8-27b is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/prod/byok\",\"provider_name\":\"Cerebras\",\"is_byok\":false,\"limit_source\":\"upstream_provider_shared_pool\",\"remedy_hint\":\"Retry shortly, add your own provider key to use your own limits (https://openrouter.ai/workspaces/prod/byok), or route to another provider with provider routing: https://openrouter.ai/docs/features/provider-routing.\",\"retry_after_seconds\":60,\"retry_after_seconds_raw\":60,\"headers\":{\"Retry-After\":\"60\"}}}"
+		}
+	],
+	"costUsd": 0.011898370000000002,
+	"usage": {
+		"worker-1": {
+			"input": 19087,
+			"output": 428,
+			"costUsd": 0.00635497,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 1
+		},
+		"verifier": {
+			"input": 11756,
+			"output": 672,
+			"costUsd": 0.005543400000000001,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 0
+		},
+		"coordinator": {
+			"input": 0,
+			"output": 0,
+			"costUsd": 0,
+			"wakes": 0,
+			"turns": 0,
+			"toolErrors": 0
+		}
+	},
+	"runDir": "/tmp/swarm-smoke-n4mxqd/.pi/swarms/smoke-20261210-160427-d99a"
+}

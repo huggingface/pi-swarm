@@ -1,0 +1,54 @@
+{
+	"trial": 10,
+	"outcome": "pass",
+	"checks": {
+		"briefHandled": true,
+		"boardRead": true,
+		"quietWhileParked": true,
+		"oneWakeForRepeat": true,
+		"noFalseWakes": true,
+		"parkedWithSwarmWait": true
+	},
+	"model": "Qwen/Qwen3.8-27B:cerebras",
+	"provider": "huggingface",
+	"wallMs": 38487,
+	"requests": {
+		"worker-1": 9,
+		"verifier": 7
+	},
+	"turns": 5,
+	"toolCalls": 16,
+	"expectedCalls": 16,
+	"malformed": 0,
+	"missingWait": 0,
+	"toolErrors": [],
+	"transportErrors": [],
+	"costUsd": 0.01790828,
+	"usage": {
+		"worker-1": {
+			"input": 26378,
+			"output": 753,
+			"costUsd": 0.006960990000000001,
+			"wakes": 3,
+			"turns": 3,
+			"toolErrors": 0
+		},
+		"verifier": {
+			"input": 25655,
+			"output": 2548,
+			"costUsd": 0.010947289999999998,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 0
+		},
+		"coordinator": {
+			"input": 0,
+			"output": 0,
+			"costUsd": 0,
+			"wakes": 0,
+			"turns": 0,
+			"toolErrors": 0
+		}
+	},
+	"runDir": "/tmp/swarm-smoke-Knz1Ap/.pi/swarms/smoke-20261210-160549-5e57"
+}

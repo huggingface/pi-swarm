@@ -1,0 +1,52 @@
+{
+	"trial": 9,
+	"outcome": "fail",
+	"failure": "timed out after 240 s waiting for ack",
+	"checks": {
+		"briefHandled": true,
+		"boardRead": true,
+		"quietWhileParked": true
+	},
+	"model": "Qwen/Qwen3.8-27B:wafer",
+	"provider": "huggingface",
+	"wallMs": 265032,
+	"requests": {
+		"worker-1": 13,
+		"verifier": 11
+	},
+	"turns": 6,
+	"toolCalls": 24,
+	"expectedCalls": 24,
+	"malformed": 0,
+	"missingWait": 0,
+	"toolErrors": [],
+	"transportErrors": [],
+	"costUsd": 0.00557896,
+	"usage": {
+		"worker-1": {
+			"input": 41266,
+			"output": 1257,
+			"costUsd": 0.0027278399999999996,
+			"wakes": 3,
+			"turns": 3,
+			"toolErrors": 0
+		},
+		"verifier": {
+			"input": 28672,
+			"output": 1390,
+			"costUsd": 0.0028511200000000004,
+			"wakes": 3,
+			"turns": 3,
+			"toolErrors": 0
+		},
+		"coordinator": {
+			"input": 0,
+			"output": 0,
+			"costUsd": 0,
+			"wakes": 0,
+			"turns": 0,
+			"toolErrors": 0
+		}
+	},
+	"runDir": "/tmp/swarm-smoke-993lfu/.pi/swarms/smoke-20261210-160601-6f26"
+}

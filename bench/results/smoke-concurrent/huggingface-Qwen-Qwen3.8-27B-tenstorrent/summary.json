@@ -1,0 +1,15 @@
+{
+	"model": "Qwen/Qwen3.8-27B:tenstorrent",
+	"provider": "huggingface",
+	"commit": "10bdb80cf089733101b52c45140c462401a8bfe9",
+	"date": "2026-12-10T16:04:11.569Z",
+	"trials": 10,
+	"passed": 9,
+	"failed": 0,
+	"transportErrors": 1,
+	"toolCalls": 142,
+	"expectedCalls": 142,
+	"malformedOrMissing": 0,
+	"medianWallS": 44,
+	"costUsd": 0.02247101
+}

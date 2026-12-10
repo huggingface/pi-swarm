@@ -1,0 +1,15 @@
+{
+	"model": "Qwen/Qwen3.8-27B:wafer",
+	"provider": "huggingface",
+	"commit": "4f6962355a75dd5b3cf79122fa0c02b6aeb2378a",
+	"date": "2026-12-10T16:11:07.559Z",
+	"trials": 10,
+	"passed": 8,
+	"failed": 2,
+	"transportErrors": 0,
+	"toolCalls": 158,
+	"expectedCalls": 158,
+	"malformedOrMissing": 0,
+	"medianWallS": 42,
+	"costUsd": 0.0348283
+}

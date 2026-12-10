@@ -36,6 +36,8 @@ const out = join(opt.out ?? "bench/results", label(provider, modelId));
 const phaseMs = Number(opt["phase-timeout"] ?? 240) * 1000;
 const quietMs = Number(opt["quiet-ms"] ?? 15_000);
 const model = loadModel(provider, modelId);
+// The commit the trials run, read before they start.
+const commit = commitOf();
 // Self-hosted runs pay for the GPU, not tokens: --usd-per-hour prices each trial by wall time.
 const usdPerHour = Number(opt["usd-per-hour"] ?? 0);
 
@@ -240,7 +242,7 @@ const pick = (k: string) => summary.map((r) => r[k] as number);
 const agg = {
 	model: modelId,
 	provider,
-	commit: commitOf(),
+	commit,
 	date: new Date().toISOString(),
 	trials: summary.length,
 	passed: summary.filter((r) => r.outcome === "pass").length,

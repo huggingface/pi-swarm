@@ -291,8 +291,10 @@ def score(tree, split="heldout", per_tool=60, allow_shell=False, jobs=8):
             failed.append(c["id"])
     rates = {t: per[t] / per_tool for t in TOOLS}
     passed = sum(per.values())
+    version = subprocess.run(["/usr/bin/wc", "--version"], capture_output=True, text=True).stdout.split("\n")[0]
     return {
         "split": split,
+        "reference": version,
         "score": 0.0 if reason else sum(rates.values()) / len(TOOLS),
         "passed": 0 if reason else passed,
         "total": len(todo),

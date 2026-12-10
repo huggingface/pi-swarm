@@ -1,0 +1,15 @@
+{
+	"model": "Qwen/Qwen3.8-27B:cerebras",
+	"provider": "huggingface",
+	"commit": "10bdb80cf089733101b52c45140c462401a8bfe9",
+	"date": "2026-12-10T16:06:27.678Z",
+	"trials": 10,
+	"passed": 1,
+	"failed": 0,
+	"transportErrors": 9,
+	"toolCalls": 144,
+	"expectedCalls": 150,
+	"malformedOrMissing": 6,
+	"medianWallS": 47,
+	"costUsd": 0.1330751
+}

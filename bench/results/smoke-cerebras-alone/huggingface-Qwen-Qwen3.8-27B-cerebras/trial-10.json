@@ -1,0 +1,63 @@
+{
+	"trial": 10,
+	"outcome": "transport_error",
+	"checks": {
+		"briefHandled": true,
+		"boardRead": true,
+		"quietWhileParked": true,
+		"oneWakeForRepeat": true,
+		"noFalseWakes": true,
+		"parkedWithSwarmWait": true
+	},
+	"model": "Qwen/Qwen3.8-27B:cerebras",
+	"provider": "huggingface",
+	"wallMs": 43019,
+	"requests": {
+		"verifier": 5,
+		"worker-1": 8
+	},
+	"turns": 4,
+	"toolCalls": 11,
+	"expectedCalls": 11,
+	"malformed": 0,
+	"missingWait": 0,
+	"toolErrors": [],
+	"transportErrors": [
+		{
+			"member": "worker-1",
+			"error": "429: {\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"qwen/qwen3.8-27b is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/prod/byok\",\"provider_name\":\"Cerebras\",\"is_byok\":false,\"limit_source\":\"upstream_provider_shared_pool\",\"remedy_hint\":\"Retry shortly, add your own provider key to use your own limits (https://openrouter.ai/workspaces/prod/byok), or route to another provider with provider routing: https://openrouter.ai/docs/features/provider-routing.\",\"retry_after_seconds\":59,\"retry_after_seconds_raw\":59,\"headers\":{\"Retry-After\":\"59\"}}}"
+		},
+		{
+			"member": "worker-1",
+			"error": "429: {\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"qwen/qwen3.8-27b is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/prod/byok\",\"provider_name\":\"Cerebras\",\"is_byok\":false,\"limit_source\":\"upstream_provider_shared_pool\",\"remedy_hint\":\"Retry shortly, add your own provider key to use your own limits (https://openrouter.ai/workspaces/prod/byok), or route to another provider with provider routing: https://openrouter.ai/docs/features/provider-routing.\",\"retry_after_seconds\":59,\"retry_after_seconds_raw\":59,\"headers\":{\"Retry-After\":\"59\"}}}"
+		}
+	],
+	"costUsd": 0.01194934,
+	"usage": {
+		"worker-1": {
+			"input": 16186,
+			"output": 436,
+			"costUsd": 0.006536180000000001,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 1
+		},
+		"verifier": {
+			"input": 11641,
+			"output": 661,
+			"costUsd": 0.005413159999999999,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 0
+		},
+		"coordinator": {
+			"input": 0,
+			"output": 0,
+			"costUsd": 0,
+			"wakes": 0,
+			"turns": 0,
+			"toolErrors": 0
+		}
+	},
+	"runDir": "/tmp/swarm-smoke-clRjnV/.pi/swarms/smoke-20261210-162019-4e79"
+}

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import type { BoardEntry, HostedModel, SwarmPlan } from "../src/types.ts";
@@ -96,23 +96,35 @@ function controller(
 	mentions: BoardEntry[] = [],
 	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
 ) {
-	const c: SwarmController = new SwarmController({
-		cwd,
-		plan: plan(),
-		policy: { ...DEFAULT_POLICY, ...policy },
-		pi: { command: process.execPath, args: [CLI] },
-		memberExtension: MEMBER_EXT,
-		env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
-		monitorIntervalMs: 60_000,
-		onCoordinatorMention: (e, o) => {
-			mentions.push(...e);
-			if (onMention) onMention(e, o);
-			// No session here: without a custom handler, an admitted coordinator turn settles at once.
-			else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
-		},
-	});
+	const c: SwarmController = track(
+		new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY, ...policy },
+			pi: { command: process.execPath, args: [CLI] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+			monitorIntervalMs: 60_000,
+			onCoordinatorMention: (e, o) => {
+				mentions.push(...e);
+				if (onMention) onMention(e, o);
+				// No session here: without a custom handler, an admitted coordinator turn settles at once.
+				else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+			},
+		}),
+	);
 	return c;
 }
+
+// Every controller a test creates is stopped afterwards, even when an assertion fails first.
+const live: SwarmController[] = [];
+function track(c: SwarmController): SwarmController {
+	live.push(c);
+	return c;
+}
+afterEach(async () => {
+	await Promise.allSettled(live.splice(0).map((c) => c.stop()));
+});
 
 beforeAll(async () => {
 	stub = new StubModel(script);
@@ -436,14 +448,16 @@ describe("SwarmController with real Pi children", () => {
 
 	it("an invalid executable fails start promptly instead of hanging", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: { command: join(cwd, "no-such-pi"), args: [] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: { command: join(cwd, "no-such-pi"), args: [] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+			}),
+		);
 		const t0 = Date.now();
 		await expect(c.start()).rejects.toThrow(/Could not start/);
 		expect(Date.now() - t0).toBeLessThan(10_000);
@@ -453,17 +467,19 @@ describe("SwarmController with real Pi children", () => {
 
 	it("a partial start failure stops the healthy sibling and cleans up", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: (m) =>
-				m.id === "verifier"
-					? { command: join(cwd, "no-such-pi"), args: [] }
-					: { command: process.execPath, args: [CLI] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: (m) =>
+					m.id === "verifier"
+						? { command: join(cwd, "no-such-pi"), args: [] }
+						: { command: process.execPath, args: [CLI] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+			}),
+		);
 		await expect(c.start()).rejects.toThrow(/@verifier/);
 		const w1 = c.snapshot().members.find((m) => m.id === "worker-1")!;
 		expect(["stopped", "killed"]).toContain(w1.state);
@@ -473,14 +489,16 @@ describe("SwarmController with real Pi children", () => {
 
 	it("tears down on a failed spawn and records the failure", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: { command: process.execPath, args: [join(cwd, "missing-cli.js")] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: { command: process.execPath, args: [join(cwd, "missing-cli.js")] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+			}),
+		);
 		await expect(c.start()).rejects.toThrow(/Could not start/);
 		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
 		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
@@ -534,19 +552,21 @@ describe("SwarmController with real Pi children", () => {
 	it("a timed run sends the time warning, keep-going and final round, then stops itself", async () => {
 		const cwd = repo();
 		const mentions: BoardEntry[] = [];
-		const c: SwarmController = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY, timeLimitMinutes: 0.08, warnMinutes: 0.03, keepGoing: true },
-			pi: { command: process.execPath, args: [CLI] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
-			monitorIntervalMs: 300,
-			onCoordinatorMention: (e, o) => {
-				mentions.push(...e);
-				if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
-			},
-		});
+		const c: SwarmController = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY, timeLimitMinutes: 0.08, warnMinutes: 0.03, keepGoing: true },
+				pi: { command: process.execPath, args: [CLI] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+				monitorIntervalMs: 300,
+				onCoordinatorMention: (e, o) => {
+					mentions.push(...e);
+					if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+				},
+			}),
+		);
 		hook = (r) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
 		try {
 			await c.start();

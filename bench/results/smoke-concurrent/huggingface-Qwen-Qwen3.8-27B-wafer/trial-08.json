@@ -1,0 +1,54 @@
+{
+	"trial": 8,
+	"outcome": "pass",
+	"checks": {
+		"briefHandled": true,
+		"boardRead": true,
+		"quietWhileParked": true,
+		"oneWakeForRepeat": true,
+		"noFalseWakes": true,
+		"parkedWithSwarmWait": true
+	},
+	"model": "Qwen/Qwen3.8-27B:wafer",
+	"provider": "huggingface",
+	"wallMs": 46277,
+	"requests": {
+		"worker-1": 13,
+		"verifier": 7
+	},
+	"turns": 6,
+	"toolCalls": 20,
+	"expectedCalls": 20,
+	"malformed": 0,
+	"missingWait": 0,
+	"toolErrors": [],
+	"transportErrors": [],
+	"costUsd": 0.004095339999999999,
+	"usage": {
+		"worker-1": {
+			"input": 40375,
+			"output": 1084,
+			"costUsd": 0.00236602,
+			"wakes": 4,
+			"turns": 4,
+			"toolErrors": 0
+		},
+		"verifier": {
+			"input": 16874,
+			"output": 834,
+			"costUsd": 0.0017293199999999997,
+			"wakes": 2,
+			"turns": 2,
+			"toolErrors": 0
+		},
+		"coordinator": {
+			"input": 0,
+			"output": 0,
+			"costUsd": 0,
+			"wakes": 0,
+			"turns": 0,
+			"toolErrors": 0
+		}
+	},
+	"runDir": "/tmp/swarm-smoke-G9gO09/.pi/swarms/smoke-20261210-160515-56bb"
+}
