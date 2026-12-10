@@ -1,0 +1,798 @@
+// The swarm controller: spawns one persistent `pi --mode rpc` child per worker and verifier,
+// owns the board, wakes members on @mentions, and keeps turns within the policy's limits.
+// The coordinator is the user's own Pi session; its mentions are handed to the extension.
+import { join } from "node:path";
+import { type BoardHandler, BoardServer } from "../board/socket.ts";
+import { LocalBoard } from "../board/store.ts";
+import { formatEntry } from "../member.ts";
+import type { SwarmPolicy } from "../policy.ts";
+import type { SwarmSource } from "../source.ts";
+import {
+	type BoardEntry,
+	fullModelId,
+	type MemberId,
+	type MemberState,
+	type MemberView,
+	type PlanMember,
+	type StallReport,
+	type SwarmPlan,
+	type SwarmSnapshot,
+	totals,
+	type Usage,
+} from "../types.ts";
+import { addWorktree, cleanupWorktrees, git, repoRoot, type Worktree } from "./git.ts";
+import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
+import { RpcChild, type RpcEvent } from "./rpc.ts";
+
+export interface ControllerOptions {
+	cwd: string;
+	plan: SwarmPlan;
+	policy: SwarmPolicy;
+	/** How to run Pi: the executable and leading arguments (e.g. node and Pi's cli.js). */
+	pi: { command: string; args: string[] };
+	/** Path to src/member.ts, loaded into every child. */
+	memberExtension: string;
+	env?: NodeJS.ProcessEnv;
+	clock?: () => number;
+	rules?: MonitorRules;
+	monitorIntervalMs?: number;
+	/** Posts that mention the coordinator, to deliver into the user's session. */
+	onCoordinatorMention?: (entries: BoardEntry[]) => void;
+	/** A new stall alert was posted. */
+	onAlert?: (report: StallReport, entry: BoardEntry) => void;
+	/** The board or members changed. */
+	onNotice?: (text: string) => void;
+}
+
+interface Member {
+	plan: PlanMember;
+	child?: RpcChild;
+	state: MemberState;
+	activity: string;
+	cwd: string;
+	worktree?: Worktree;
+	sessionDir: string;
+	generation: number;
+	queued: boolean;
+	turnActive: boolean;
+	stopping: boolean;
+	usage: Usage;
+	baseUsage: Usage;
+	contextTokens: number;
+	wakes: number;
+	turns: number;
+	toolErrors: number;
+	failedCalls: string[];
+	lastProgressAt: number;
+	lastPost?: number;
+	lastPostAt?: number;
+	recent: string[];
+}
+
+export interface RunResults {
+	runId: string;
+	swarm: string;
+	goal: string;
+	model: string;
+	provider: string;
+	pin?: string;
+	outcome: "done" | "stopped" | "failed";
+	summary?: string;
+	startedAt: string;
+	endedAt: string;
+	wallMs: number;
+	commit?: string;
+	policy: SwarmPolicy;
+	members: Record<MemberId, Usage & { wakes: number; turns: number; toolErrors: number }>;
+	totals: Usage;
+	posts: number;
+	stalls: { member: MemberId; rules: string[]; at: string; alertSeq: number }[];
+	worktrees: { removed: string[]; kept: { path: string; reason: string }[] };
+}
+
+const ZERO: Usage = { input: 0, output: 0, costUsd: 0 };
+const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
+
+export const runIdFor = (plan: SwarmPlan, now: number): string => {
+	const d = new Date(now);
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${plan.id}-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+};
+
+export function memberPrompt(plan: SwarmPlan, m: PlanMember, cwd: string): string {
+	const roster = plan.members
+		.filter((x) => x.role !== "monitor")
+		.map((x) => `@${x.id} (${x.role}${x.id === "coordinator" ? ", the user's session" : ""})`)
+		.join(", ");
+	const workspace =
+		m.workspace.kind === "worktree"
+			? `your own git worktree at ${cwd} on branch ${m.workspace.branch}. Commit your work there; never push or merge.`
+			: m.workspace.kind === "readonly"
+				? `the main checkout at ${cwd}, read-only. Inspect other members' branches with git (git log, git diff, git worktree list) and run tests, but do not edit files.`
+				: `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files in your brief.`;
+	return [
+		`You are @${m.id}, the ${m.role} in the swarm "${plan.id}".`,
+		`Swarm goal: ${plan.goal}`,
+		`Members: ${roster}.`,
+		`Your workspace is ${workspace}`,
+		"Coordinate only through the swarm board. When you are woken, call read_board first. Post handoffs and results with post_message, saying what you did (branch and commit when relevant) and @mentioning who should act next. When your work is posted, call swarm_wait as your only tool call to park until someone mentions you. Do not poll the board in a loop.",
+		m.role === "verifier"
+			? "As verifier: when a worker posts work for you, check out or diff the named branch and commit, run the tests, then post failures to the owner or sign off to @coordinator."
+			: "When your part is ready, post a result that @mentions the verifier.",
+	].join("\n\n");
+}
+
+export class SwarmController implements SwarmSource {
+	readonly runId: string;
+	readonly runDir: string;
+	readonly board: LocalBoard;
+	private server: BoardServer;
+	private members = new Map<MemberId, Member>();
+	private queue: MemberId[] = [];
+	private listeners = new Set<() => void>();
+	private phase: SwarmSnapshot["phase"] = "planned";
+	private startedAt: number;
+	private stall: StallReport | undefined;
+	private alerted = new Set<string>();
+	private stalls: RunResults["stalls"] = [];
+	private monitorTimer: NodeJS.Timeout | undefined;
+	private monitorCheckedAt: number | undefined;
+	private coordinatorBusy = false;
+	private budgetNoticed = false;
+	private maxTurnCost = 0;
+	private commit: string | undefined;
+	private root = "";
+	private clock: () => number;
+	private coordinatorUsage: Usage = ZERO;
+	results: RunResults | undefined;
+
+	constructor(private opts: ControllerOptions) {
+		this.clock = opts.clock ?? Date.now;
+		this.startedAt = this.clock();
+		this.runId = runIdFor(opts.plan, this.startedAt);
+		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
+		const roster = opts.plan.members.filter((m) => m.role !== "monitor").map((m) => m.id);
+		if (!roster.includes("coordinator")) roster.unshift("coordinator");
+		if (opts.plan.members.some((m) => m.role === "monitor")) roster.push("monitor");
+		this.board = new LocalBoard(this.runDir, roster, this.clock);
+		this.server = new BoardServer(this.handle);
+		this.board.subscribe((e) => this.onPost(e));
+	}
+
+	// ── SwarmSource ──────────────────────────────────────────────────────────
+
+	snapshot(): SwarmSnapshot {
+		const now = this.clock();
+		const plan = { ...this.opts.plan, boardPath: `.pi/swarms/${this.runId}/` };
+		const views: MemberView[] = plan.members.map((pm) => {
+			const m = this.members.get(pm.id);
+			const base = {
+				id: pm.id,
+				role: pm.role,
+				workspace: pm.workspace,
+				brief: pm.brief,
+				readCursor: this.board.cursors.get(pm.id) ?? 0,
+				wakes: m?.wakes ?? 0,
+				toolErrors: m?.toolErrors ?? 0,
+				flagged: this.stall?.member === pm.id,
+				lastPost: m?.lastPost ?? this.lastPostBy(pm.id)?.seq,
+				lastPostAt: m?.lastPostAt ?? this.lastPostBy(pm.id)?.ts,
+			};
+			if (pm.role === "coordinator") {
+				return {
+					...base,
+					state: this.coordinatorBusy ? "working" : "waiting",
+					activity: this.coordinatorBusy ? "this session · working" : "this session · parked until you or an @mention",
+					usage: this.coordinatorUsage,
+					contextTokens: 0,
+				};
+			}
+			if (pm.role === "monitor") {
+				return {
+					...base,
+					state: "rules",
+					activity: `rule-based · 0 model calls · checks every ${Math.round((this.opts.monitorIntervalMs ?? 30_000) / 1000)} s`,
+					usage: ZERO,
+					contextTokens: 0,
+				};
+			}
+			return {
+				...base,
+				state: m?.state ?? "starting",
+				activity: m?.activity ?? "starting",
+				usage: m?.usage ?? ZERO,
+				contextTokens: m?.contextTokens ?? 0,
+			};
+		});
+		return {
+			plan,
+			phase: this.phase,
+			startedAt: this.startedAt,
+			now,
+			members: views,
+			posts: [...this.board.entries],
+			...(this.stall ? { stall: this.stall } : {}),
+			...(this.monitorCheckedAt ? { monitorCheckedAt: this.monitorCheckedAt } : {}),
+		};
+	}
+
+	subscribe(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
+	}
+
+	private emit(): void {
+		for (const l of this.listeners) l();
+	}
+
+	private lastPostBy(id: MemberId): BoardEntry | undefined {
+		for (let i = this.board.entries.length - 1; i >= 0; i--) {
+			if (this.board.entries[i]?.from === id) return this.board.entries[i];
+		}
+		return undefined;
+	}
+
+	// ── Start ────────────────────────────────────────────────────────────────
+
+	/** Create worktrees, spawn every member, post the briefs. A partial failure tears everything down. */
+	async start(): Promise<void> {
+		const { plan } = this.opts;
+		const root = await repoRoot(this.opts.cwd);
+		const needsGit = plan.members.some((m) => m.workspace.kind === "worktree");
+		if (needsGit && !root)
+			throw new Error("Worktrees need a git repository; run /swarm inside one or use a shared checkout");
+		this.root = root ?? this.opts.cwd;
+		this.commit = root ? await git(root, "rev-parse", "HEAD").catch(() => undefined) : undefined;
+		this.board.writeJson("plan.json", { runId: this.runId, ...plan, commit: this.commit, policy: this.opts.policy });
+		const socket = await this.server.listen();
+
+		const spawned: Member[] = [];
+		try {
+			for (const pm of plan.members.filter(isChildRole)) {
+				let cwd = this.root;
+				let worktree: Worktree | undefined;
+				if (pm.workspace.kind === "worktree") {
+					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch ?? `swarm/${pm.id}`);
+					cwd = worktree.path;
+				}
+				const m: Member = {
+					plan: pm,
+					state: "starting",
+					activity: "starting",
+					cwd,
+					worktree,
+					sessionDir: join(this.runDir, "sessions", pm.id),
+					generation: 1,
+					queued: false,
+					turnActive: false,
+					stopping: false,
+					usage: ZERO,
+					baseUsage: ZERO,
+					contextTokens: 0,
+					wakes: 0,
+					turns: 0,
+					toolErrors: 0,
+					failedCalls: [],
+					lastProgressAt: this.clock(),
+					recent: [],
+				};
+				this.members.set(pm.id, m);
+				spawned.push(m);
+			}
+			const results = await Promise.allSettled(spawned.map((m) => this.spawnChild(m, socket)));
+			const failed = results
+				.map((r, i) => ({ r, m: spawned[i]! }))
+				.filter((x) => x.r.status === "rejected")
+				.map((x) => `@${x.m.plan.id}: ${(x.r as PromiseRejectedResult).reason?.message ?? x.r}`);
+			if (failed.length) throw new Error(`Could not start ${failed.join("; ")}`);
+		} catch (err) {
+			await Promise.allSettled(spawned.map((m) => m.child?.stop(2000)));
+			const trees = spawned.flatMap((m) => (m.worktree ? [m.worktree] : []));
+			if (trees.length) await cleanupWorktrees(this.root, trees);
+			await this.server.close();
+			this.phase = "stopped";
+			this.board.postSync("system", { kind: "system", text: `Start failed: ${(err as Error).message}` });
+			this.writeResults("failed", (err as Error).message);
+			this.emit();
+			throw err;
+		}
+
+		this.phase = "running";
+		this.writeMembers();
+		for (const pm of plan.members.filter(isChildRole)) {
+			this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
+		}
+		const trees = spawned.filter((m) => m.worktree).map((m) => m.worktree!.branch);
+		this.board.postSync("system", {
+			kind: "system",
+			text: `started ${spawned.length} members on ${fullModelId(plan.model)} · ${trees.length ? `worktrees ${trees.join(", ")}` : "shared checkout"}`,
+		});
+		const every = this.opts.monitorIntervalMs ?? 30_000;
+		this.monitorTimer = setInterval(() => this.runMonitor(), every);
+		this.monitorTimer.unref?.();
+		this.emit();
+	}
+
+	private async spawnChild(m: Member, socket: string): Promise<void> {
+		const { plan } = this.opts;
+		const args = [
+			...this.opts.pi.args,
+			"--mode",
+			"rpc",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"-e",
+			this.opts.memberExtension,
+			"--provider",
+			plan.model.provider,
+			"--model",
+			fullModelId(plan.model),
+			"--session-dir",
+			m.sessionDir,
+			"--append-system-prompt",
+			memberPrompt(plan, m.plan, m.cwd),
+		];
+		const gen = m.generation;
+		const child = new RpcChild({
+			command: this.opts.pi.command,
+			args,
+			cwd: m.cwd,
+			env: { ...process.env, ...this.opts.env, PI_SWARM_SOCKET: socket, PI_SWARM_MEMBER: m.plan.id },
+			onEvent: (e) => {
+				if (m.generation === gen) this.onEvent(m, e);
+			},
+			onExit: (code, stderr) => {
+				if (m.generation !== gen) return;
+				const wasStopping = m.stopping;
+				m.turnActive = false;
+				m.state = wasStopping ? "stopped" : "killed";
+				m.activity = wasStopping
+					? "stopped"
+					: `exited (${code ?? "signal"}) ${stderr.split("\n").filter(Boolean).at(-1) ?? ""}`;
+				if (!wasStopping && this.phase === "running") {
+					this.board.postSync("system", { kind: "system", text: `@${m.plan.id} exited unexpectedly: ${m.activity}` });
+				}
+				this.pump();
+				this.emit();
+			},
+		});
+		m.child = child;
+		child.start();
+		// A cheap command proves the child is up and its extension loaded.
+		await child.send({ type: "get_state" });
+		m.state = "waiting";
+		m.activity = "ready";
+	}
+
+	// ── Board traffic ────────────────────────────────────────────────────────
+
+	private handle: BoardHandler = (member, req) => {
+		const m = this.members.get(member);
+		if (!m) throw new Error(`@${member} is not a member of this swarm`);
+		if (req.op === "post") {
+			const entry = this.board.postSync(member, req.draft);
+			return { entry };
+		}
+		if (req.op === "read") {
+			const since = req.since ?? this.board.cursors.get(member) ?? 0;
+			return { page: this.board.readSync(since, member, req.limit) };
+		}
+		// park: if a mention landed after the member last read, hand it over instead of parking.
+		const unread = this.board.unreadFor(member);
+		if (unread.length) {
+			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
+			this.board.markRead(member, unread.at(-1)!);
+			return { parked: false, unread: entries };
+		}
+		m.activity = req.reason ? `parked · ${req.reason}` : "parked until an @mention";
+		return { parked: true, unread: [] };
+	};
+
+	private onPost(e: BoardEntry): void {
+		const author = this.members.get(e.from);
+		if (author) {
+			author.lastProgressAt = e.ts;
+			author.lastPost = e.seq;
+			author.lastPostAt = e.ts;
+			if (this.stall?.member === e.from) this.clearStall();
+		}
+		for (const id of e.to) {
+			if (id === "coordinator") this.deliverToCoordinator();
+			else this.wake(id);
+		}
+		this.emit();
+	}
+
+	private deliverToCoordinator(): void {
+		const unread = this.board.unreadFor("coordinator");
+		if (!unread.length) return;
+		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
+		this.board.markRead("coordinator", unread.at(-1)!);
+		this.opts.onCoordinatorMention?.(entries);
+	}
+
+	/** Coordinator turns in the user's session count toward maxActiveTurns. */
+	setCoordinatorBusy(busy: boolean, usage?: Usage): void {
+		this.coordinatorBusy = busy;
+		if (usage) this.coordinatorUsage = usage;
+		if (!busy) this.pump();
+		this.emit();
+	}
+
+	/** Post as the coordinator (the user's session). */
+	post(draft: Parameters<LocalBoard["postSync"]>[1]): BoardEntry {
+		return this.board.postSync("coordinator", draft);
+	}
+
+	// ── Wakes and turns ──────────────────────────────────────────────────────
+
+	/** Queue one wake. Repeated mentions while queued or mid-turn collapse into this one. */
+	wake(id: MemberId): void {
+		const m = this.members.get(id);
+		if (!m?.child || m.child.exited || m.stopping || this.phase === "stopped" || this.phase === "done") return;
+		if (m.turnActive || m.queued) return;
+		m.queued = true;
+		this.queue.push(id);
+		this.pump();
+	}
+
+	private activeTurns(): number {
+		let n = this.coordinatorBusy ? 1 : 0;
+		for (const m of this.members.values()) if (m.turnActive) n++;
+		return n;
+	}
+
+	spent(): number {
+		return (
+			totals([...this.members.values()].map((m) => ({ usage: m.usage }) as MemberView)).costUsd +
+			this.coordinatorUsage.costUsd
+		);
+	}
+
+	/** Stop dispatching before the cap: keep room for every turn in flight plus the next one. */
+	private budgetAllows(): boolean {
+		const cap = this.opts.policy.budgetUsd;
+		if (!cap) return true;
+		const p = this.opts.plan.model.price;
+		const reserve = Math.max(this.maxTurnCost, (20_000 * p.input + 2_000 * p.output) / 1e6);
+		return this.spent() + reserve * (this.activeTurns() + 1) < cap;
+	}
+
+	private pump(): void {
+		while (this.queue.length && this.activeTurns() < this.opts.policy.maxActiveTurns) {
+			if (!this.budgetAllows()) {
+				if (!this.budgetNoticed) {
+					this.budgetNoticed = true;
+					const cap = this.opts.policy.budgetUsd ?? 0;
+					this.board.postSync("system", {
+						kind: "system",
+						text: `budget: $${this.spent().toFixed(3)} spent of $${cap.toFixed(2)}; no new turns will start. ${this.queue.length} wake(s) held.`,
+					});
+					this.opts.onNotice?.(
+						`Swarm budget reached ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}); wakes are held.`,
+					);
+				}
+				return;
+			}
+			const id = this.queue.shift()!;
+			const m = this.members.get(id);
+			if (!m) continue;
+			m.queued = false;
+			if (!m.child || m.child.exited || m.stopping) continue;
+			void this.startTurn(m);
+		}
+	}
+
+	private wakeMessage(m: Member): string {
+		const unread = this.board.unreadFor(m.plan.id);
+		const which = unread.length ? `#${unread.join(", #")}` : "the board";
+		return `You were mentioned on the swarm board (${which}). Call read_board, act on it, post your result with post_message, then finish with swarm_wait.`;
+	}
+
+	private async startTurn(m: Member): Promise<void> {
+		m.turnActive = true;
+		m.wakes++;
+		m.turns++;
+		m.state = "working";
+		m.activity = "woken";
+		m.lastProgressAt = this.clock();
+		this.emit();
+		try {
+			const r = await m.child!.prompt(this.wakeMessage(m), false);
+			if (r.disposition === "handled") m.turnActive = false;
+		} catch (err) {
+			m.turnActive = false;
+			m.state = "waiting";
+			m.activity = `wake failed: ${(err as Error).message}`;
+		}
+		this.pump();
+		this.emit();
+	}
+
+	private onEvent(m: Member, e: RpcEvent): void {
+		switch (e.type) {
+			case "agent_start":
+				m.state = "working";
+				break;
+			case "tool_execution_start": {
+				m.state = "tool";
+				const args = JSON.stringify(e.args ?? {});
+				m.activity = `${e.toolName}: ${args.length > 60 ? `${args.slice(0, 59)}…` : args}`;
+				break;
+			}
+			case "tool_execution_end": {
+				m.state = "working";
+				if (e.isError) {
+					m.toolErrors++;
+					m.failedCalls.push(`${e.toolName}`);
+					m.failedCalls = m.failedCalls.slice(-10);
+				} else m.failedCalls = [];
+				break;
+			}
+			case "tool_execution_start_args":
+				break;
+			case "message_end": {
+				const msg = e.message as { role?: string; content?: unknown } | undefined;
+				if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+					const text = msg.content
+						.filter((c: { type?: string }) => c.type === "text")
+						.map((c: { text?: string }) => c.text ?? "")
+						.join("")
+						.trim();
+					if (text) m.recent = [...m.recent, text].slice(-5);
+				}
+				break;
+			}
+			case "agent_settled":
+				void this.onSettled(m, Boolean(e.aborted));
+				break;
+		}
+		this.emit();
+	}
+
+	private async onSettled(m: Member, aborted: boolean): Promise<void> {
+		m.turnActive = false;
+		m.state = m.stopping ? "stopped" : "waiting";
+		if (aborted && !m.stopping) m.activity = "aborted";
+		else if (!m.activity.startsWith("parked")) m.activity = "parked";
+		try {
+			const s = await m.child!.stats();
+			const before = m.usage.costUsd;
+			m.usage = {
+				input: m.baseUsage.input + s.tokens.input + s.tokens.cacheRead,
+				output: m.baseUsage.output + s.tokens.output,
+				costUsd: m.baseUsage.costUsd + s.cost,
+			};
+			this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - before);
+			m.contextTokens = s.contextUsage?.tokens ?? m.contextTokens;
+		} catch {
+			// The child may be exiting; keep the last numbers.
+		}
+		this.writeMembers();
+		// A post that raced with parking still gets its wake.
+		if (!m.stopping && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
+		this.pump();
+		this.emit();
+	}
+
+	// ── Monitor ──────────────────────────────────────────────────────────────
+
+	runMonitor(): void {
+		if (this.phase !== "running" && this.phase !== "stalled") return;
+		const now = this.clock();
+		this.monitorCheckedAt = now;
+		const finding = checkMonitor(
+			{
+				now,
+				posts: this.board.entries,
+				done: false,
+				members: [...this.members.values()].map((m) => ({
+					id: m.plan.id,
+					state: m.state,
+					lastProgressAt: m.lastProgressAt,
+					failedCalls: m.failedCalls,
+					unread: this.board.unreadFor(m.plan.id),
+				})),
+			},
+			this.opts.rules ?? DEFAULT_RULES,
+		);
+		for (const id of finding.rewake) this.wake(id);
+		if (finding.stall && finding.key && !this.alerted.has(finding.key)) {
+			this.alerted.add(finding.key);
+			const r = finding.stall;
+			const text = `Stall: ${r.summary} Rules hit: ${r.rules.join(", ")}. Press alt+t or run /swarm triage.`;
+			const author = this.board.roster.includes("monitor") ? "monitor" : "system";
+			const entry = this.board.postSync(author, { kind: "alert", text });
+			this.stall = { ...r, alertSeq: entry.seq };
+			this.stalls.push({ member: r.member, rules: r.rules, at: new Date(now).toISOString(), alertSeq: entry.seq });
+			this.phase = "stalled";
+			this.opts.onAlert?.(this.stall, entry);
+		}
+		this.emit();
+	}
+
+	private clearStall(): void {
+		this.stall = undefined;
+		if (this.phase === "stalled") this.phase = "running";
+	}
+
+	// ── Triage and control ───────────────────────────────────────────────────
+
+	/** Steer unread posts into a member's session now, or wake it if parked. */
+	async deliver(id: MemberId): Promise<string> {
+		const m = this.members.get(id);
+		if (!m?.child) return `@${id} has no session`;
+		const unread = this.board.unreadFor(id);
+		if (!unread.length) return `@${id} has nothing unread`;
+		if (!m.turnActive) {
+			this.wake(id);
+			return `Woke @${id} for #${unread.join(", #")}`;
+		}
+		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
+		await m.child.send({
+			type: "steer",
+			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}`,
+		});
+		this.board.markRead(id, unread.at(-1)!);
+		this.clearStall();
+		this.emit();
+		return `Delivered #${unread.join(", #")} to @${id}`;
+	}
+
+	nudge(id: MemberId): string {
+		const author = this.board.roster.includes("monitor") ? "monitor" : "system";
+		const e = this.board.postSync(author, {
+			to: [id],
+			text: `@${id} reminder: read the board and post where you are.`,
+		});
+		return `Nudged @${id} (#${e.seq})`;
+	}
+
+	async compact(id: MemberId): Promise<string> {
+		const m = this.members.get(id);
+		if (!m?.child) return `@${id} has no session`;
+		if (m.turnActive) await m.child.abort().catch(() => {});
+		await m.child.compact();
+		this.clearStall();
+		this.emit();
+		return `Compacted @${id}'s context`;
+	}
+
+	/** Abort and replace a member with a fresh session from its brief and the board. Worktree kept. */
+	async replace(id: MemberId): Promise<string> {
+		const m = this.members.get(id);
+		if (!m) return `@${id} is not a member`;
+		m.stopping = true;
+		await m.child?.stop(3000);
+		m.baseUsage = m.usage;
+		m.generation++;
+		m.stopping = false;
+		m.queued = false;
+		m.turnActive = false;
+		m.failedCalls = [];
+		m.sessionDir = join(this.runDir, "sessions", `${id}-${m.generation}`);
+		await this.spawnChild(m, this.server.path);
+		this.board.markRead(id, 0);
+		this.board.cursors.set(id, 0);
+		this.clearStall();
+		this.board.postSync("system", { kind: "system", text: `replaced @${id} with a fresh session` });
+		this.wake(id);
+		return `Replaced @${id}; it will re-read its brief and the board`;
+	}
+
+	recent(id: MemberId): string[] {
+		return this.members.get(id)?.recent ?? [];
+	}
+
+	/** Stop one member (abort, then end its process). The board and its worktree stay. */
+	async stopMember(id: MemberId): Promise<string> {
+		const m = this.members.get(id);
+		if (!m?.child) return `@${id} is not running`;
+		m.stopping = true;
+		this.queue = this.queue.filter((q) => q !== id);
+		if (m.turnActive) await m.child.abort().catch(() => {});
+		await m.child.stop(3000);
+		m.state = "stopped";
+		m.activity = "stopped by you";
+		this.board.postSync("system", { kind: "system", text: `stopped @${id}` });
+		this.emit();
+		return `Stopped @${id}`;
+	}
+
+	/** Coordinator reports the goal met: end the run. */
+	async finish(summary: string): Promise<RunResults> {
+		this.board.postSync("coordinator", { kind: "result", text: summary });
+		return this.shutdown("done", summary);
+	}
+
+	async stop(): Promise<RunResults> {
+		return this.shutdown("stopped");
+	}
+
+	private async shutdown(outcome: RunResults["outcome"], summary?: string): Promise<RunResults> {
+		if (this.results) return this.results;
+		clearInterval(this.monitorTimer);
+		this.queue = [];
+		const ms = [...this.members.values()];
+		for (const m of ms) m.stopping = true;
+		await Promise.allSettled(ms.map(async (m) => (m.turnActive ? m.child?.abort() : undefined)));
+		await Promise.allSettled(ms.map((m) => m.child?.stop(3000)));
+		for (const m of ms) {
+			m.state = "stopped";
+			m.activity = outcome === "done" ? "done" : "stopped";
+		}
+		await this.server.close();
+		const trees = ms.flatMap((m) => (m.worktree ? [m.worktree] : []));
+		const cleaned = trees.length ? await cleanupWorktrees(this.root, trees) : { removed: [], kept: [] };
+		this.phase = outcome === "done" ? "done" : "stopped";
+		this.stall = undefined;
+		this.board.postSync("system", {
+			kind: "system",
+			text: `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · worktrees removed ${cleaned.removed.length}${cleaned.kept.length ? `, kept ${cleaned.kept.map((k) => `${k.worktree.member} (${k.reason})`).join(", ")}` : ""}`,
+		});
+		const results = this.writeResults(outcome, summary, cleaned);
+		this.emit();
+		return results;
+	}
+
+	private writeMembers(): void {
+		this.board.writeJson(
+			"members.json",
+			[...this.members.values()].map((m) => ({
+				id: m.plan.id,
+				role: m.plan.role,
+				state: m.state,
+				cwd: m.cwd,
+				branch: m.worktree?.branch,
+				sessionDir: m.sessionDir,
+				usage: m.usage,
+				wakes: m.wakes,
+				turns: m.turns,
+				toolErrors: m.toolErrors,
+			})),
+		);
+	}
+
+	private writeResults(
+		outcome: RunResults["outcome"],
+		summary?: string,
+		cleaned: { removed: Worktree[]; kept: { worktree: Worktree; reason: string }[] } = { removed: [], kept: [] },
+	): RunResults {
+		const end = this.clock();
+		const model = this.opts.plan.model;
+		const members: RunResults["members"] = {};
+		for (const m of this.members.values()) {
+			members[m.plan.id] = { ...m.usage, wakes: m.wakes, turns: m.turns, toolErrors: m.toolErrors };
+		}
+		members.coordinator = { ...this.coordinatorUsage, wakes: 0, turns: 0, toolErrors: 0 };
+		const results: RunResults = {
+			runId: this.runId,
+			swarm: this.opts.plan.id,
+			goal: this.opts.plan.goal,
+			model: fullModelId(model),
+			provider: model.provider,
+			...(model.pin ? { pin: model.pin } : {}),
+			outcome,
+			...(summary ? { summary } : {}),
+			startedAt: new Date(this.startedAt).toISOString(),
+			endedAt: new Date(end).toISOString(),
+			wallMs: end - this.startedAt,
+			...(this.commit ? { commit: this.commit } : {}),
+			policy: this.opts.policy,
+			members,
+			totals: totals(Object.values(members).map((u) => ({ usage: u }) as unknown as MemberView)),
+			posts: this.board.entries.length,
+			stalls: this.stalls,
+			worktrees: {
+				removed: cleaned.removed.map((w) => w.path),
+				kept: cleaned.kept.map((k) => ({ path: k.worktree.path, reason: k.reason })),
+			},
+		};
+		this.results = results;
+		this.board.writeJson("results.json", results);
+		this.writeMembers();
+		return results;
+	}
+}
