@@ -3,10 +3,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
-import type { BoardEntry, HostedModel, SwarmPlan } from "../src/types.ts";
+import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
 import { type Script, StubModel } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -95,24 +95,38 @@ function controller(
 	policy: Partial<SwarmPolicy> = {},
 	mentions: BoardEntry[] = [],
 	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
+	coordinatorUsage?: () => Usage,
 ) {
-	const c: SwarmController = new SwarmController({
-		cwd,
-		plan: plan(),
-		policy: { ...DEFAULT_POLICY, ...policy },
-		pi: { command: process.execPath, args: [CLI] },
-		memberExtension: MEMBER_EXT,
-		env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
-		monitorIntervalMs: 60_000,
-		onCoordinatorMention: (e, o) => {
-			mentions.push(...e);
-			if (onMention) onMention(e, o);
-			// No session here: without a custom handler, an admitted coordinator turn settles at once.
-			else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
-		},
-	});
+	const c: SwarmController = track(
+		new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY, ...policy },
+			pi: { command: process.execPath, args: [CLI] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+			monitorIntervalMs: 60_000,
+			coordinatorUsage,
+			onCoordinatorMention: (e, o) => {
+				mentions.push(...e);
+				if (onMention) onMention(e, o);
+				// No session here: without a custom handler, an admitted coordinator turn settles at once.
+				else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+			},
+		}),
+	);
 	return c;
 }
+
+// Every controller a test creates is stopped afterwards, even when an assertion fails first.
+const live: SwarmController[] = [];
+function track(c: SwarmController): SwarmController {
+	live.push(c);
+	return c;
+}
+afterEach(async () => {
+	await Promise.allSettled(live.splice(0).map((c) => c.stop()));
+});
 
 beforeAll(async () => {
 	stub = new StubModel(script);
@@ -133,7 +147,7 @@ beforeAll(async () => {
 							input: ["text"],
 							contextWindow: 262144,
 							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							cost: { input: 0.06, output: 1.96, cacheRead: 0.03, cacheWrite: 0.12 },
 						},
 					],
 				},
@@ -208,7 +222,7 @@ describe("SwarmController with real Pi children", () => {
 			if (existsSync(wt)) writeFileSync(join(wt, "draft.py"), "x = 1\n");
 			const results = await c.finish("All done");
 			expect(results.outcome).toBe("done");
-			expect(results.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
+			expect(results?.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
 			expect(readFileSync(join(wt, "draft.py"), "utf8")).toBe("x = 1\n");
 		}
 		const saved = JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"));
@@ -294,6 +308,7 @@ describe("SwarmController with real Pi children", () => {
 		const c = controller(cwd);
 		const from = stub.requests.length;
 		const mine = () => stub.requests.slice(from);
+		let results: Awaited<ReturnType<typeof c.stop>> | undefined;
 		hook = (r) => {
 			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
 			if (r.member !== "verifier") return undefined;
@@ -315,10 +330,11 @@ describe("SwarmController with real Pi children", () => {
 			expect(execFileSync("git", ["status", "--porcelain"], { cwd }).toString()).toBe("");
 		} finally {
 			hook = undefined;
+			// Shut down even when an assertion above fails, so no Pi child or socket outlives the test.
+			results = await c.stop();
 		}
 		// The verifier's untracked file makes its scratch checkout dirty: teardown keeps it.
-		const results = await c.stop();
-		expect(results.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
+		expect(results?.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
 		expect(readFileSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"), "utf8")).toBe("x\n");
 	}, 90_000);
 
@@ -392,6 +408,45 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 120_000);
 
+	describe("the coordinator's usage after the run ends", () => {
+		const session = { costUsd: 0 };
+		const usage = (): Usage => ({ ...ZERO_USAGE, costUsd: session.costUsd });
+		const recorded = (c: SwarmController) =>
+			JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8")).members.coordinator.costUsd;
+
+		it("ended with the coordinator idle: later chat changes nothing", async () => {
+			session.costUsd = 0.25;
+			const c = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, usage);
+			await c.start();
+			await c.stop("Time limit reached");
+			expect(recorded(c)).toBe(0.25);
+			// An unrelated turn afterwards grows the session and reports its responses.
+			c.setCoordinatorBusy(true);
+			session.costUsd = 1.15;
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, input: 900, costUsd: 0.9 });
+			c.setCoordinatorBusy(false);
+			expect(recorded(c)).toBe(0.25);
+			expect(c.results!.members.coordinator!.costUsd).toBe(0.25);
+			expect(c.spent()).toBe(0.25);
+		}, 60_000);
+
+		it("ended mid-turn: that turn counts until it settles, nothing after", async () => {
+			session.costUsd = 0.25;
+			const c = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, usage);
+			await c.start();
+			c.setCoordinatorBusy(true);
+			await c.stop("Time limit reached");
+			session.costUsd = 0.5;
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 0.25 });
+			expect(recorded(c)).toBe(0.5);
+			c.setCoordinatorBusy(false);
+			session.costUsd = 1.4;
+			c.setCoordinatorBusy(true);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 0.9 });
+			expect(recorded(c)).toBe(0.5);
+		}, 60_000);
+	});
+
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();
 		const c = controller(cwd, { budgetUsd: 0.000001 });
@@ -434,14 +489,16 @@ describe("SwarmController with real Pi children", () => {
 
 	it("an invalid executable fails start promptly instead of hanging", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: { command: join(cwd, "no-such-pi"), args: [] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: { command: join(cwd, "no-such-pi"), args: [] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+			}),
+		);
 		const t0 = Date.now();
 		await expect(c.start()).rejects.toThrow(/Could not start/);
 		expect(Date.now() - t0).toBeLessThan(10_000);
@@ -451,17 +508,19 @@ describe("SwarmController with real Pi children", () => {
 
 	it("a partial start failure stops the healthy sibling and cleans up", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: (m) =>
-				m.id === "verifier"
-					? { command: join(cwd, "no-such-pi"), args: [] }
-					: { command: process.execPath, args: [CLI] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: (m) =>
+					m.id === "verifier"
+						? { command: join(cwd, "no-such-pi"), args: [] }
+						: { command: process.execPath, args: [CLI] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+			}),
+		);
 		await expect(c.start()).rejects.toThrow(/@verifier/);
 		const w1 = c.snapshot().members.find((m) => m.id === "worker-1")!;
 		expect(["stopped", "killed"]).toContain(w1.state);
@@ -471,16 +530,108 @@ describe("SwarmController with real Pi children", () => {
 
 	it("tears down on a failed spawn and records the failure", async () => {
 		const cwd = repo();
-		const c = new SwarmController({
-			cwd,
-			plan: plan(),
-			policy: { ...DEFAULT_POLICY },
-			pi: { command: process.execPath, args: [join(cwd, "missing-cli.js")] },
-			memberExtension: MEMBER_EXT,
-			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
-		});
+		const c = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: { command: process.execPath, args: [join(cwd, "missing-cli.js")] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+			}),
+		);
 		await expect(c.start()).rejects.toThrow(/Could not start/);
 		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
 		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
 	}, 30_000);
+
+	it("members get the SWARM.md prompt, tool texts and a shared branch; results count posts and silence", async () => {
+		const cwd = repo();
+		writeFileSync(join(cwd, "SWARM.md"), "## tool: read_board\n\nCatch up on the board (project text).\n");
+		const c = controller(cwd, { board: { maxLen: 30, wake: ["mention"] } });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "worker-1") {
+				if (r.step === 0) return { tool: "read_board" };
+				if (r.step === 1) return { tool: "post_message", args: { text: "x".repeat(40) } };
+				if (r.step === 2) return { tool: "post_message", args: { text: "landed abc @verifier" } };
+				return { tool: "swarm_wait" };
+			}
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			return undefined;
+		};
+		let results: Awaited<ReturnType<typeof c.stop>> | undefined;
+		try {
+			await c.start();
+			expect(execFileSync("git", ["branch", "--list", c.branch], { cwd }).toString()).toContain(c.branch);
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 3), 30_000, "worker parks");
+			// The mention reaches the verifier as a wake after it parks, or handed over in the turn it was
+			// still finishing: either way a later request of its carries the post.
+			await until(
+				() => mine().some((r) => r.member === "verifier" && JSON.stringify(r.messages).includes("landed abc")),
+				30_000,
+				"the verifier to get the post",
+			);
+			const first = mine().find((r) => r.member === "worker-1")!;
+			expect(first.system).toContain(`git push . HEAD:${c.branch}`);
+			expect(first.system).toContain("Your brief: Build reader.py");
+			expect(first.tools.find((t) => t.name === "read_board")?.description).toBe(
+				"Catch up on the board (project text).",
+			);
+			expect(first.lastUser).toContain("New posts for you on the swarm board");
+			expect(first.lastUser).toContain("claim your piece");
+			// The over-long post comes back as a tool error naming the limit.
+			const afterLong = mine().find((r) => r.member === "worker-1" && r.step === 2)!;
+			expect(JSON.stringify(afterLong.messages.at(-1))).toContain("the board allows 30");
+		} finally {
+			hook = undefined;
+			results = await c.stop();
+		}
+		expect(results.members["worker-1"]).toMatchObject({ posts: 1, reads: 1 });
+		expect(results.members.verifier?.posts).toBe(0);
+		expect(results.silent).toEqual(["verifier"]);
+		expect(results.branch.name).toBe(c.branch);
+		expect(results.prompts.sources.at(-1)).toBe(join(cwd, "SWARM.md"));
+		expect(results.members["worker-1"]?.toolErrors).toBe(1);
+	}, 90_000);
+
+	it("a timed run sends the time warning, keep-going and final round, then stops itself", async () => {
+		const cwd = repo();
+		const mentions: BoardEntry[] = [];
+		const events: string[] = [];
+		const c: SwarmController = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY, timeLimitMinutes: 0.08, warnMinutes: 0.03, keepGoing: true },
+				pi: { command: process.execPath, args: [CLI] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+				monitorIntervalMs: 300,
+				onMemberEvent: (id, e) => events.push(`${id}:${e.type}`),
+				onCoordinatorMention: (e, o) => {
+					mentions.push(...e);
+					if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+				},
+			}),
+		);
+		hook = (r) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		try {
+			await c.start();
+			await until(() => c.results !== undefined, 30_000, "the run to stop itself");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+		const system = c.board.entries.filter((e) => e.from === "system").map((e) => e.text);
+		expect(system.some((t) => t.startsWith("There is still time left"))).toBe(true);
+		expect(system.some((t) => /^About \d+ minutes remain/.test(t))).toBe(true);
+		expect(system.some((t) => t.startsWith("The run is ending"))).toBe(true);
+		expect(mentions.some((e) => e.text.startsWith("There is still time left"))).toBe(true);
+		expect(c.results).toMatchObject({ outcome: "stopped", summary: "Time limit reached" });
+		// onMemberEvent sees every member's RPC events.
+		expect(events).toContain("worker-1:agent_settled");
+		expect(events).toContain("verifier:tool_execution_end");
+	}, 60_000);
 });

@@ -2,6 +2,8 @@
 // `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
 // controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
@@ -13,7 +15,19 @@ import { formatEntry, formatPage } from "./member.ts";
 import { buildPlan, hostedModelFrom, type PlanInput, planningPrompt, type SessionModel } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import type { BoardEntry, MemberId, StallReport, SwarmPlan, SwarmSnapshot, Usage } from "./types.ts";
+import {
+	addUsage,
+	type BoardEntry,
+	fromPiUsage,
+	type MemberId,
+	type PiUsage,
+	type StallReport,
+	type SwarmPlan,
+	type SwarmSnapshot,
+	sessionUsage,
+	type Usage,
+	ZERO_USAGE,
+} from "./types.ts";
 import { BoardView } from "./ui/board.ts";
 import { defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
@@ -30,6 +44,7 @@ export const SUBCOMMANDS: readonly { name: string; description: string }[] = [
 	{ name: "status", description: "Show members, tokens and cost" },
 	{ name: "triage", description: "Open stall triage (alt+t)" },
 	{ name: "stop", description: "Stop the swarm, or one member: /swarm stop @worker-1" },
+	{ name: "plan", description: "Start a saved plan for approval: /swarm plan <file.json>" },
 	{ name: "demo", description: `Load a fixture scene: ${SCENES.join(", ")}` },
 ];
 
@@ -65,10 +80,15 @@ export interface LiveSwarm extends SwarmSource {
 	recent(id: MemberId): string[];
 	setCoordinatorBusy(busy: boolean): void;
 	recordCoordinatorUsage(delta: Usage): void;
+	/** The coordinator's SWARM.md prompt (team, board, role: coordinator). */
+	coordinatorPrompt?(): string;
 }
 
 export type SwarmFactory = (
-	opts: Pick<ControllerOptions, "cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice">,
+	opts: Pick<
+		ControllerOptions,
+		"cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice" | "coordinatorUsage"
+	>,
 ) => LiveSwarm;
 
 /** How to launch Pi for members: the running Pi's own runtime and CLI script. */
@@ -111,7 +131,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The user's session is the coordinator. Its activity is tracked whether or not a swarm runs,
 		// because swarm_plan starts the swarm in the middle of a coordinator turn.
 		let coordinatorActive = false;
-		let turnUsage: Usage = { input: 0, output: 0, costUsd: 0 };
+		let turnUsage: Usage = ZERO_USAGE;
+		// The coordinator session's usage when its current turn started: a run started mid-turn counts
+		// the turn from there.
+		let turnBase: Usage = ZERO_USAGE;
 		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
 		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
 		let usageTarget: LiveSwarm | undefined;
@@ -189,30 +212,32 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
-		pi.on("agent_start", () => {
+		pi.on("agent_start", (_event, ctx) => {
 			coordinatorActive = true;
-			turnUsage = { input: 0, output: 0, costUsd: 0 };
+			turnUsage = ZERO_USAGE;
+			turnBase = sessionUsage(ctx.sessionManager.getEntries());
+			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
+			// this turn: only a turn in flight when a run ends still counts toward it.
+			if (!running()) usageTarget = undefined;
 			usageTarget?.setCoordinatorBusy(true);
 		});
 		pi.on("message_end", (event) => {
-			const msg = (
-				event as { message?: { role?: string; usage?: { input?: number; output?: number; cost?: { total?: number } } } }
-			).message;
+			const msg = (event as { message?: { role?: string; usage?: PiUsage } }).message;
 			if (msg?.role !== "assistant" || !msg.usage) return;
-			const delta: Usage = {
-				input: msg.usage.input ?? 0,
-				output: msg.usage.output ?? 0,
-				costUsd: msg.usage.cost?.total ?? 0,
-			};
-			turnUsage = {
-				input: turnUsage.input + delta.input,
-				output: turnUsage.output + delta.output,
-				costUsd: turnUsage.costUsd + delta.costUsd,
-			};
+			const delta = fromPiUsage(msg.usage);
+			turnUsage = addUsage(turnUsage, delta);
+			usageTarget?.recordCoordinatorUsage(delta);
+		});
+		// Compaction is charged too (its usage is in the session, which results.json reads).
+		pi.on("session_compact", (event) => {
+			const delta = fromPiUsage((event.compactionEntry as { usage?: PiUsage }).usage);
+			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
 		});
 		pi.on("agent_settled", () => {
 			coordinatorActive = false;
+			// The turn's entries are all in the session now: refresh a finished run's results.
+			usageTarget?.recordCoordinatorUsage(ZERO_USAGE);
 			usageTarget?.setCoordinatorBusy(false);
 			if (!running()) usageTarget = undefined;
 		});
@@ -319,6 +344,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
 		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
+			const runBase = coordinatorActive ? turnBase : sessionUsage(ctx.sessionManager.getEntries());
 			const swarm = factory({
 				cwd: ctx.cwd,
 				plan,
@@ -326,6 +352,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				onCoordinatorMention: onMention,
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
+				coordinatorUsage: () => addUsage(sessionUsage(ctx.sessionManager.getEntries()), runBase, -1),
 			});
 			fixture.clear();
 			live = swarm;
@@ -343,6 +370,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const snap = swarm.snapshot();
 			const briefs = snap.posts.filter((p) => p.kind === "brief").map((p) => p.seq);
 			return [
+				...(swarm.coordinatorPrompt ? [swarm.coordinatorPrompt(), "\n\n"] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member), read_board to catch up,",
 				`and swarm_finish once @verifier has signed off and you have proposed the merge${policy.merge === "user" ? " for the user to run" : ""}. Do not edit the members' files yourself.`,
@@ -637,6 +665,55 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			pi.sendUserMessage(planningPrompt(goal));
 		};
 
+		/**
+		 * Start a saved plan ({id, goal, members}, e.g. an earlier run's plan.json) on the session's
+		 * model, after the usual approval. The coordinator then gets its prompt and the start notice.
+		 */
+		const planFromFile = async (file: string, ctx: ExtensionContext) => {
+			if (running()) {
+				ctx.ui.notify("A swarm is already running. Stop it with /swarm stop first.", "warning");
+				return;
+			}
+			if (!ctx.model) {
+				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
+				return;
+			}
+			let input: PlanInput;
+			try {
+				const raw = JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")) as PlanInput;
+				input = {
+					id: raw.id,
+					goal: raw.goal,
+					members: raw.members
+						.filter((m) => m.role === "worker" || m.role === "verifier")
+						.map((m) => {
+							const kind = (m.workspace as { kind?: string } | string | undefined) ?? undefined;
+							const ws = typeof kind === "string" ? kind : kind?.kind;
+							return {
+								id: m.id,
+								role: m.role,
+								brief: m.brief,
+								...(ws === "worktree" || ws === "shared" || ws === "readonly" ? { workspace: ws } : {}),
+							};
+						}),
+				};
+			} catch (err) {
+				ctx.ui.notify(`Could not read plan ${file}: ${(err as Error).message}`, "warning");
+				return;
+			}
+			const approved = await confirmPlan(buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel)), ctx);
+			if (!approved) return;
+			try {
+				const started = await startLive(approved.plan, approved.cardId, ctx);
+				pi.sendUserMessage(started);
+			} catch (err) {
+				live = undefined;
+				usageTarget = undefined;
+				refresh();
+				ctx.ui.notify(`The swarm did not start: ${(err as Error).message}`, "warning");
+			}
+		};
+
 		pi.registerCommand("swarm", {
 			description: "Plan and start a swarm: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
@@ -668,6 +745,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 						return openTriage(ctx);
 					case "stop":
 						return stop(rest, ctx);
+					case "plan":
+						return planFromFile(rest, ctx);
 					case "demo": {
 						const scene = (rest || "running") as Scene;
 						if (!SCENES.includes(scene)) {

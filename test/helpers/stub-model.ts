@@ -15,6 +15,9 @@ interface ChatMessage {
 }
 
 export interface StubRequest {
+	/** The system prompt, and the tools offered with their descriptions. */
+	system: string;
+	tools: { name: string; description: string }[];
 	member: string;
 	/** Index of this turn for the member: user messages seen so far, minus one. */
 	turn: number;
@@ -43,7 +46,11 @@ export class StubModel {
 				body += d;
 			});
 			req.on("end", () => {
-				const json = JSON.parse(body || "{}") as { messages?: ChatMessage[]; model?: string };
+				const json = JSON.parse(body || "{}") as {
+					messages?: ChatMessage[];
+					model?: string;
+					tools?: { function?: { name?: string; description?: string } }[];
+				};
 				const messages = json.messages ?? [];
 				const system = messages
 					.filter((m) => m.role === "system" || m.role === "developer")
@@ -54,6 +61,11 @@ export class StubModel {
 				const lastUserIdx = users.at(-1)?.i ?? 0;
 				const step = messages.slice(lastUserIdx).filter((m) => m.role === "tool").length;
 				const r: StubRequest = {
+					system,
+					tools: (json.tools ?? []).map((t) => ({
+						name: t.function?.name ?? "",
+						description: t.function?.description ?? "",
+					})),
 					member,
 					turn: Math.max(0, users.length - 1),
 					step,
@@ -97,7 +109,7 @@ export class StubModel {
 				chunk({}, "stop");
 			}
 			res.write(
-				`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } })}\n\n`,
+				`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100, prompt_tokens_details: { cached_tokens: 400, cache_write_tokens: 100 } } })}\n\n`,
 			);
 			res.end("data: [DONE]\n\n");
 		}
@@ -130,7 +142,7 @@ export function stubAgentEnv(home: string, url: string): Record<string, string> 
 							input: ["text"],
 							contextWindow: 262144,
 							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							cost: { input: 0.06, output: 1.96, cacheRead: 0.03, cacheWrite: 0.12 },
 						},
 					],
 				},

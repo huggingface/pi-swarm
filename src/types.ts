@@ -22,10 +22,59 @@ export interface Workspace {
 	path?: string;
 }
 
+/** Token use and cost, in Pi's categories: `input` is uncached prompt tokens. */
 export interface Usage {
 	input: number;
 	output: number;
+	cacheRead: number;
+	cacheWrite: number;
 	costUsd: number;
+}
+
+export const ZERO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+
+export const addUsage = (a: Usage, b: Usage, sign = 1): Usage => ({
+	input: a.input + sign * b.input,
+	output: a.output + sign * b.output,
+	cacheRead: a.cacheRead + sign * b.cacheRead,
+	cacheWrite: a.cacheWrite + sign * b.cacheWrite,
+	costUsd: a.costUsd + sign * b.costUsd,
+});
+
+/** Prompt tokens of every kind, for display. */
+export const promptTokens = (u: Usage): number => u.input + u.cacheRead + u.cacheWrite;
+
+/** Pi's usage record (an assistant message's, a compaction's) as a Usage. */
+export interface PiUsage {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: { total?: number };
+}
+export const fromPiUsage = (u: PiUsage | undefined): Usage => ({
+	input: u?.input ?? 0,
+	output: u?.output ?? 0,
+	cacheRead: u?.cacheRead ?? 0,
+	cacheWrite: u?.cacheWrite ?? 0,
+	costUsd: u?.cost?.total ?? 0,
+});
+
+/**
+ * A session's total usage from its entries, summed the way Pi's get_session_stats does: assistant
+ * and tool-result messages, usage entries, and compaction and branch summaries.
+ */
+export function sessionUsage(
+	entries: readonly { type: string; usage?: PiUsage; message?: { role?: string; usage?: PiUsage } }[],
+): Usage {
+	let total = ZERO_USAGE;
+	for (const e of entries) {
+		if (e.type === "usage" || e.type === "compaction" || e.type === "branch_summary")
+			total = addUsage(total, fromPiUsage(e.usage));
+		else if (e.type === "message" && (e.message?.role === "assistant" || e.message?.role === "toolResult"))
+			total = addUsage(total, fromPiUsage(e.message.usage));
+	}
+	return total;
 }
 
 export interface MemberView {
@@ -60,6 +109,8 @@ export interface BoardEntry {
 	text: string;
 	/** Post this one answers or refers to. */
 	ref?: number;
+	/** Members the post wakes, when the board's wake rules reach beyond `to` (threads, channel). */
+	wake?: MemberId[];
 }
 
 /** The single model binding every member shares. */
@@ -130,11 +181,4 @@ export interface SwarmSnapshot {
 export const fullModelId = (m: HostedModel): string => (m.pin ? `${m.model}:${m.pin}` : m.model);
 
 export const totals = (members: readonly MemberView[]): Usage =>
-	members.reduce(
-		(acc, m) => ({
-			input: acc.input + m.usage.input,
-			output: acc.output + m.usage.output,
-			costUsd: acc.costUsd + m.usage.costUsd,
-		}),
-		{ input: 0, output: 0, costUsd: 0 },
-	);
+	members.reduce((acc, m) => addUsage(acc, m.usage), ZERO_USAGE);

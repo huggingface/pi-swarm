@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
 import { FixtureSource } from "../src/source.ts";
-import type { BoardEntry } from "../src/types.ts";
+import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
 import { plainTheme } from "../src/ui/plain.ts";
 
 interface Message {
@@ -28,9 +28,15 @@ interface Tool {
 }
 
 // A swarm that only replays fixtures, standing in for the controller.
-function fakeFactory(log: string[]): SwarmFactory {
+function fakeFactory(
+	log: string[],
+	seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {},
+): SwarmFactory {
 	return (opts) => {
+		seen.opts = opts;
 		const f = new FixtureSource();
+		// The run ending without the coordinator (its time limit or budget).
+		seen.endOnItsOwn = () => f.stop();
 		const posts: BoardEntry[] = [];
 		const swarm: LiveSwarm = {
 			runId: `${opts.plan.id}-run`,
@@ -43,12 +49,12 @@ function fakeFactory(log: string[]): SwarmFactory {
 			stop: async () => {
 				log.push("stop");
 				f.stop();
-				return { totals: { input: 0, output: 0, costUsd: 0 }, outcome: "stopped" };
+				return { totals: { ...ZERO_USAGE }, outcome: "stopped" };
 			},
 			finish: async (summary) => {
 				log.push(`finish ${summary}`);
 				f.stop();
-				return { totals: { input: 0, output: 0, costUsd: 0.01 }, outcome: "done" };
+				return { totals: { ...ZERO_USAGE, costUsd: 0.01 }, outcome: "done" };
 			},
 			stopMember: async (id) => `Stopped @${id}`,
 			post: (d) => {
@@ -101,6 +107,9 @@ function fakePi() {
 	const messages: Message[] = [];
 	const userMessages: string[] = [];
 	const entries: string[] = [];
+	// The coordinator's session entries, as Pi's sessionManager returns them.
+	const session: { type: string; usage?: unknown; message?: unknown }[] = [];
+	const seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {};
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -131,6 +140,7 @@ function fakePi() {
 	const ctx = {
 		hasUI: true,
 		cwd: mkdtempSync(join(tmpdir(), "swarm-ext-")),
+		sessionManager: { getEntries: () => session },
 		model: {
 			id: "Qwen/Qwen3.8-27B:wafer",
 			provider: "huggingface",
@@ -150,7 +160,7 @@ function fakePi() {
 			custom: async () => undefined as unknown,
 		},
 	};
-	const ext = createSwarmExtension(fakeFactory(log));
+	const ext = createSwarmExtension(fakeFactory(log, seen));
 	ext(pi as never);
 	handlers.get("session_start")?.({}, ctx);
 	const plan = fixturePlan("Build gguf-peek");
@@ -165,6 +175,8 @@ function fakePi() {
 		pi,
 		ctx,
 		log,
+		session,
+		seen,
 		commands,
 		shortcuts,
 		renderers,
@@ -247,6 +259,33 @@ describe("extension wiring", () => {
 		expect(f.log.indexOf("usage 0.25")).toBeLessThan(start);
 	});
 
+	it("the run's coordinator usage is its session's since the turn that started it, cache and compaction included", async () => {
+		const f = fakePi();
+		const msg = (usage: object) => ({ type: "message", message: { role: "assistant", usage } });
+		const u = (input: number, cacheRead: number, cacheWrite: number, output: number, total: number) => ({
+			input,
+			cacheRead,
+			cacheWrite,
+			output,
+			cost: { total },
+		});
+		// Earlier chat in the session is not the run's.
+		f.session.push(msg(u(5000, 0, 0, 500, 1)));
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		// The planning turn, which started the run, is.
+		f.session.push(msg(u(100, 800, 50, 20, 0.1)));
+		await f.swarmPlan();
+		f.session.push(msg(u(200, 1600, 0, 40, 0.2)));
+		f.session.push({ type: "compaction", usage: u(3000, 0, 0, 300, 0.3) });
+		f.session.push({ type: "message", message: { role: "user" } });
+		const usage = f.seen.opts!.coordinatorUsage!();
+		expect(usage).toMatchObject({ input: 3300, cacheRead: 2400, cacheWrite: 50, output: 360 });
+		expect(usage.costUsd).toBeCloseTo(0.6, 9);
+		// Compaction is charged to the running swarm as it happens.
+		f.handlers.get("session_compact")?.({ compactionEntry: { usage: u(10, 0, 0, 1, 0.05) } }, f.ctx);
+		expect(f.log).toContain("usage 0.05");
+	});
+
 	it("usage from the turn that finishes the swarm still reaches it", async () => {
 		const f = fakePi();
 		f.handlers.get("agent_start")?.({}, f.ctx);
@@ -259,6 +298,19 @@ describe("extension wiring", () => {
 		f.handlers.get("agent_start")?.({}, f.ctx);
 		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.75 } } } }, f.ctx);
 		expect(f.log).not.toContain("usage 0.75");
+	});
+
+	it("a run that ends on its own while the coordinator is idle takes nothing from later chat", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.seen.endOnItsOwn!();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.9 } } } }, f.ctx);
+		f.handlers.get("session_compact")?.({ compactionEntry: { usage: { cost: { total: 0.4 } } } }, f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.log).not.toContain("usage 0.9");
+		expect(f.log).not.toContain("usage 0.4");
+		expect(f.log.filter((l) => l === "busy true")).toEqual([]);
 	});
 
 	it("a second plan opens pending and expanded; the first card stays started", async () => {

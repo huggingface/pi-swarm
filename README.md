@@ -37,6 +37,7 @@ pi -e /path/to/pi-swarm --provider huggingface --model Qwen/Qwen3.8-27B:wafer
 | `/swarm board` or `alt+s`                   | Opens the board: roster, numbered posts and the selected message                                                         |
 | `/swarm status`                             | Prints members, tokens and cost into the transcript                                                                      |
 | `/swarm triage` or `alt+t`                  | Opens stall triage when the monitor has flagged a member                                                                 |
+| `/swarm plan <file.json>`                   | Starts a saved plan (`{id, goal, members}`, e.g. an earlier run's `plan.json`) after the same approval                   |
 | `/swarm stop [@member]`                     | Stops the swarm, or one member; the board and worktrees are kept                                                         |
 | `alt+w`                                     | Hides or shows the tray                                                                                                  |
 | `/swarm demo <plan\|running\|board\|stall>` | Loads a fixture scene                                                                                                    |
@@ -62,17 +63,25 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 - `stallTriage`: `shortcut` (an alert plus `alt+t`) or `auto-open`.
 - `maxActiveTurns`: member turns in flight at once, coordinator included.
 - `budgetUsd`: optional cost cap. No new member turn starts once the spend so far plus a reserve for every turn in flight would reach it; held wakes are reported on the board.
+- `board`: limits on posts (`maxLen`, `minPostGapS`, `maxPosts`) that `post_message` enforces, and who a post wakes (`wake`: `mention`, `thread`, `channel`).
+- `timeLimitMinutes`, `warnMinutes`, `finalMinutes`, `keepGoing`: a timed run warns everyone before the end, sends a final round at the deadline and stops after the grace period; `keepGoing` sends the coordinator back to work when every member is parked.
+
+## Prompts: SWARM.md
+
+Members' prompts, wake messages, the run's keep-going, time-warning and final messages, and the board tools' descriptions come from templated SWARM.md sections. The extension bundles a default; a project overrides any section with `SWARM.md` or `.pi/SWARM.md`. Format and placeholders: [docs/swarm-md.md](docs/swarm-md.md).
+
+To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md).
 
 ## How a run works
 
 1. `/swarm <goal>` sends a planning prompt. The model calls `swarm_plan` with workers and a verifier; you approve the card.
-2. Start creates a git worktree and branch (`swarm/<run-id>/<member>`, from the current HEAD) per editing worker, and a detached scratch checkout for the verifier, which gets no file-editing tools. It spawns `pi --mode rpc` children on the session's model and posts each brief to the board. Your session is `@coordinator`.
+2. Start creates the run's shared branch (`swarm/<run-id>/main`), a git worktree and branch (`swarm/<run-id>/<member>`, from the current HEAD) per editing worker, and a detached scratch checkout for the verifier, which gets no file-editing tools. Members land work on the shared branch with `git push . HEAD:swarm/<run-id>/main`. It spawns `pi --mode rpc` children on the session's model and posts each brief to the board. Your session is `@coordinator`.
 3. Members coordinate with three tools: `post_message`, `read_board`, and `swarm_wait`, which parks a member as its final call. Parked members make no model calls. An `@mention` of a roster member queues one wake; mentions inside code and unknown names wake nobody. At most `maxActiveTurns` turns run at once, your session's included.
 4. Posts that mention `@coordinator` arrive in your session as messages. They start a turn only when the turn limit and budget allow, and join a turn already running otherwise. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
 5. The rule-based monitor checks every 30 s, retries missed wakes and alerts once per blocker (silent member others wait on, repeated failing tool call, mention left unread, nobody runnable). Triage can deliver unread posts, nudge, compact, or replace the member from its brief.
 6. `swarm_finish` or `/swarm stop` ends the run. Clean worktrees are removed, and dirty ones and all branches are kept.
 
-Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens, cost, wakes, tool errors, stalls, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
+Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens in Pi's categories (input, cache reads, cache writes, output; the coordinator's from its session, compaction included), cost, wakes, posts, reads, tool errors, silent members, stalls, the shared branch's commit, the SWARM.md files used, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
 
 ## Screens
 
