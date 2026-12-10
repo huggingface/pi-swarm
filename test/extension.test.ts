@@ -3,7 +3,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import swarmExtension from "../src/index.ts";
+import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
+import { createSwarmExtension, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
+import { FixtureSource } from "../src/source.ts";
+import type { BoardEntry } from "../src/types.ts";
 import { plainTheme } from "../src/ui/plain.ts";
 
 interface Message {
@@ -12,6 +15,72 @@ interface Message {
 	details?: unknown;
 }
 type Renderer = (m: Message, o: { expanded: boolean }, t: unknown) => { render(width: number): string[] } | undefined;
+interface Tool {
+	name: string;
+	defaultActive?: boolean;
+	execute: (
+		id: string,
+		params: unknown,
+		signal: unknown,
+		onUpdate: unknown,
+		ctx: unknown,
+	) => Promise<{ content: { text: string }[] }>;
+}
+
+// A swarm that only replays fixtures, standing in for the controller.
+function fakeFactory(log: string[]): SwarmFactory {
+	return (opts) => {
+		const f = new FixtureSource();
+		const posts: BoardEntry[] = [];
+		const swarm: LiveSwarm = {
+			runId: `${opts.plan.id}-run`,
+			snapshot: () => f.snapshot()!,
+			subscribe: (l) => f.subscribe(l),
+			start: async () => {
+				log.push(`start ${opts.plan.id}`);
+				f.setScene("running", { plan: opts.plan });
+			},
+			stop: async () => {
+				log.push("stop");
+				f.stop();
+				return { totals: { input: 0, output: 0, costUsd: 0 }, outcome: "stopped" };
+			},
+			finish: async (summary) => {
+				log.push(`finish ${summary}`);
+				f.stop();
+				return { totals: { input: 0, output: 0, costUsd: 0.01 }, outcome: "done" };
+			},
+			stopMember: async (id) => `Stopped @${id}`,
+			post: (d) => {
+				const e = {
+					seq: posts.length + 1,
+					ts: 0,
+					from: "coordinator",
+					to: d.to ?? [],
+					kind: "message",
+					text: d.text,
+				} as BoardEntry;
+				posts.push(e);
+				log.push(`post ${d.text}`);
+				return e;
+			},
+			read: () => ({ entries: posts, last: posts.length }),
+			postAsUser: (t) => swarm.post({ text: t }),
+			deliver: async (id) => `Delivered to @${id}`,
+			nudge: (id) => `Nudged @${id}`,
+			compact: async (id) => `Compacted @${id}`,
+			replace: async (id) => `Replaced @${id}`,
+			recent: () => [],
+			setCoordinatorBusy: (b) => {
+				log.push(`busy ${b}`);
+			},
+			recordCoordinatorUsage: (u) => {
+				log.push(`usage ${u.costUsd}`);
+			},
+		};
+		return swarm;
+	};
+}
 
 // Renders a sent message the way Pi would, through the extension's registered renderer.
 function renderMessage(f: ReturnType<typeof fakePi>, m: Message, width = 120): string[] {
@@ -19,26 +88,39 @@ function renderMessage(f: ReturnType<typeof fakePi>, m: Message, width = 120): s
 	return f.renderFns.get(m.customType)?.(m, { expanded: false }, theme)?.render(width) ?? [];
 }
 
-// A recording stand-in for Pi's ExtensionAPI and context: enough to drive commands.
+// A recording stand-in for Pi's ExtensionAPI and context: enough to drive commands and tools.
 function fakePi() {
+	const log: string[] = [];
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const shortcuts = new Map<string, unknown>();
 	const renderers = new Set<string>();
 	const renderFns = new Map<string, Renderer>();
+	const tools = new Map<string, Tool>();
+	let activeTools = ["read", "bash"];
 	const handlers = new Map<string, (e: unknown, ctx: unknown) => void>();
 	const messages: Message[] = [];
+	const userMessages: string[] = [];
 	const entries: string[] = [];
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
 			commands.set(name, opts),
 		registerShortcut: (key: string, opts: unknown) => shortcuts.set(key, opts),
+		registerTool: (t: Tool) => {
+			tools.set(t.name, t);
+			if (t.defaultActive !== false) activeTools.push(t.name);
+		},
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (names: string[]) => {
+			activeTools = names;
+		},
 		registerMessageRenderer: (type: string, fn: Renderer) => {
 			renderers.add(type);
 			renderFns.set(type, fn);
 		},
 		registerEntryRenderer: (type: string) => renderers.add(type),
 		sendMessage: (m: Message) => messages.push(m),
+		sendUserMessage: (t: string) => userMessages.push(t),
 		appendEntry: (type: string) => entries.push(type),
 	};
 	const widgets = new Map<string, unknown>();
@@ -49,6 +131,13 @@ function fakePi() {
 	const ctx = {
 		hasUI: true,
 		cwd: mkdtempSync(join(tmpdir(), "swarm-ext-")),
+		model: {
+			id: "Qwen/Qwen3.8-27B:wafer",
+			provider: "huggingface",
+			contextWindow: 262144,
+			maxTokens: 32768,
+			cost: { input: 0.06, output: 1.96 },
+		},
 		ui: {
 			theme: plainTheme,
 			setWidget: (k: string, v: unknown) => widgets.set(k, v),
@@ -58,18 +147,33 @@ function fakePi() {
 				selects.push(choices);
 				return selectAnswer(choices);
 			},
-			custom: async () => undefined,
+			custom: async () => undefined as unknown,
 		},
 	};
+	const ext = createSwarmExtension(fakeFactory(log));
+	ext(pi as never);
+	handlers.get("session_start")?.({}, ctx);
+	const plan = fixturePlan("Build gguf-peek");
+	const planArgs = (goal = "Build gguf-peek") => ({
+		id: "gguf-peek",
+		goal,
+		members: plan.members
+			.filter((m) => m.role === "worker" || m.role === "verifier")
+			.map((m) => ({ id: m.id, role: m.role, brief: m.brief })),
+	});
 	return {
 		pi,
 		ctx,
+		log,
 		commands,
 		shortcuts,
 		renderers,
 		renderFns,
+		tools,
+		active: () => activeTools,
 		handlers,
 		messages,
+		userMessages,
 		entries,
 		widgets,
 		status,
@@ -78,43 +182,96 @@ function fakePi() {
 		answer: (f: (c: string[]) => string | undefined) => {
 			selectAnswer = f as typeof selectAnswer;
 		},
+		swarmPlan: (goal?: string) => tools.get("swarm_plan")!.execute("1", planArgs(goal), undefined, undefined, ctx),
+		tool: (name: string, params: unknown) => tools.get(name)!.execute("1", params, undefined, undefined, ctx),
 	};
 }
 
 describe("extension wiring", () => {
-	it("registers /swarm, its shortcuts and renderers", () => {
+	it("registers /swarm, its shortcuts, renderers and inactive coordinator tools", () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
 		expect([...f.commands.keys()]).toEqual(["swarm"]);
 		expect([...f.shortcuts.keys()].sort()).toEqual(["alt+s", "alt+t", "alt+w"]);
-		expect(f.renderers).toEqual(new Set(["swarm-plan", "swarm-status"]));
+		expect(f.renderers).toEqual(new Set(["swarm-plan", "swarm-open", "swarm-status"]));
+		expect([...f.tools.keys()].sort()).toEqual(["post_message", "read_board", "swarm_finish", "swarm_plan"]);
+		expect(f.active()).toEqual(["read", "bash"]);
 	});
 
-	it("/swarm <goal> shows the plan, and Start brings up the tray and status", async () => {
+	it("/swarm <goal> asks the session's model for a plan through swarm_plan", async () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
-		f.handlers.get("session_start")?.({}, f.ctx);
 		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+		expect(f.active()).toContain("swarm_plan");
+		expect(f.userMessages[0]).toContain("Build gguf-peek");
+		expect(f.userMessages[0]).toContain("swarm_plan");
+	});
+
+	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {
+		const f = fakePi();
+		const r = await f.swarmPlan();
 		expect(f.messages[0]?.customType).toBe("swarm-plan");
 		expect(f.messages[0]?.content).toContain("Build gguf-peek");
+		expect(f.messages[0]?.content).toContain("Qwen/Qwen3.8-27B:wafer");
 		expect(f.selects[0]?.[0]).toMatch(/^Start/);
+		expect(f.log).toContain("start gguf-peek");
+		expect(r.content[0]?.text).toMatch(/Started swarm gguf-peek/);
 		expect(f.widgets.get("swarm-tray")).toBeTypeOf("function");
 		expect(f.status.get("swarm")).toContain("gguf-peek");
-		expect(f.messages.at(-1)?.content).toContain("Started gguf-peek");
+		expect(f.active()).toEqual(expect.arrayContaining(["post_message", "read_board", "swarm_finish"]));
+		await f.tool("post_message", { text: "@worker-2 sizes in GiB" });
+		expect(f.log).toContain("post @worker-2 sizes in GiB");
+		await expect(f.swarmPlan()).rejects.toThrow(/already running/);
+		const done = await f.tool("swarm_finish", { summary: "merged" });
+		expect(done.content[0]?.text).toContain("finished (done)");
+	});
+
+	it("coordinator turns are reported to the running swarm", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.log).toEqual(expect.arrayContaining(["busy true", "busy false"]));
+	});
+
+	it("the planning turn holds its slot and is charged before members start", async () => {
+		const f = fakePi();
+		// swarm_plan runs inside a coordinator turn that began before any swarm existed.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.(
+			{ message: { role: "assistant", usage: { input: 1000, output: 100, cost: { total: 0.25 } } } },
+			f.ctx,
+		);
+		await f.swarmPlan();
+		const start = f.log.indexOf("start gguf-peek");
+		expect(f.log.indexOf("busy true")).toBeGreaterThanOrEqual(0);
+		expect(f.log.indexOf("busy true")).toBeLessThan(start);
+		expect(f.log.indexOf("usage 0.25")).toBeLessThan(start);
+	});
+
+	it("usage from the turn that finishes the swarm still reaches it", async () => {
+		const f = fakePi();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		await f.swarmPlan();
+		await f.tool("swarm_finish", { summary: "done" });
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.5 } } } }, f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.log).toContain("usage 0.5");
+		// After that turn settles, later chat is not charged to the finished swarm.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.75 } } } }, f.ctx);
+		expect(f.log).not.toContain("usage 0.75");
 	});
 
 	it("a second plan opens pending and expanded; the first card stays started", async () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
-		f.handlers.get("session_start")?.({}, f.ctx);
-		await f.commands.get("swarm")?.handler("First goal", f.ctx);
+		await f.swarmPlan("First goal");
+		await f.commands.get("swarm")?.handler("stop", f.ctx);
 		let secondCard: string[] = [];
 		f.answer((c) => {
 			// Render the new card while its confirmation is still open.
 			secondCard = renderMessage(f, f.messages.at(-1)!);
 			return c.at(-1);
 		});
-		await f.commands.get("swarm")?.handler("Second goal", f.ctx);
+		await f.swarmPlan("Second goal");
 		const plans = f.messages.filter((m) => m.customType === "swarm-plan");
 		expect(plans).toHaveLength(2);
 		expect(secondCard.join("\n")).toContain("Second goal");
@@ -124,12 +281,12 @@ describe("extension wiring", () => {
 		expect(first[0]).toContain("ctrl+o to expand");
 	});
 
-	it("Cancel leaves nothing running", async () => {
+	it("Cancel starts nothing and tells the coordinator", async () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
-		f.handlers.get("session_start")?.({}, f.ctx);
 		f.answer((c) => c.at(-1));
-		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+		const r = await f.swarmPlan();
+		expect(r.content[0]?.text).toMatch(/cancelled/);
+		expect(f.log).not.toContain("start gguf-peek");
 		expect(f.widgets.get("swarm-tray")).toBeUndefined();
 		await f.commands.get("swarm")?.handler("board", f.ctx);
 		expect(f.notes.at(-1)).toMatch(/No swarm is running/);
@@ -137,8 +294,6 @@ describe("extension wiring", () => {
 
 	it("a stall posts an alert and leaves triage closed by default", async () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
-		f.handlers.get("session_start")?.({}, f.ctx);
 		let opened = 0;
 		f.ctx.ui.custom = async () => {
 			opened++;
@@ -150,10 +305,27 @@ describe("extension wiring", () => {
 		expect(f.status.get("swarm")).toContain("stall");
 	});
 
-	it("/swarm stop clears the tray and keeps the board", async () => {
+	it("triage actions go to the running swarm", async () => {
 		const f = fakePi();
-		swarmExtension(f.pi as never);
-		f.handlers.get("session_start")?.({}, f.ctx);
+		await f.swarmPlan();
+		// The fake swarm's snapshot has no stall; triage says so instead of opening.
+		await f.commands.get("swarm")?.handler("triage", f.ctx);
+		expect(f.notes.at(-1)).toMatch(/No stall right now/);
+	});
+
+	it("/swarm stop stops the swarm, clears the tray and keeps the board", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		await f.commands.get("swarm")?.handler("stop @worker-1", f.ctx);
+		expect(f.notes.at(-1)).toBe("Stopped @worker-1");
+		await f.commands.get("swarm")?.handler("stop", f.ctx);
+		expect(f.log).toContain("stop");
+		expect(f.widgets.get("swarm-tray")).toBeUndefined();
+		expect(f.notes.at(-1)).toContain("board, branches and any dirty worktrees are kept");
+	});
+
+	it("/swarm stop on a fixture keeps the board", async () => {
+		const f = fakePi();
 		await f.commands.get("swarm")?.handler("demo running", f.ctx);
 		await f.commands.get("swarm")?.handler("stop", f.ctx);
 		expect(f.widgets.get("swarm-tray")).toBeUndefined();

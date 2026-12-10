@@ -1,0 +1,161 @@
+// The whole loop in real Pi: the user's session (RPC mode, extension loaded) plans with
+// swarm_plan, the user approves over the extension UI protocol, members hand off on the board,
+// the verifier's mention wakes the coordinator, and swarm_finish writes results.json.
+// Every model call goes to a scripted stub on localhost.
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { type Script, StubModel, stubAgentEnv } from "./helpers/stub-model.ts";
+
+const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+
+const script: Script = (r) => {
+	if (r.member === "coordinator") {
+		if (r.lastUser.includes("Plan a swarm")) {
+			if (r.step === 0)
+				return {
+					tool: "swarm_plan",
+					args: {
+						id: "e2e",
+						goal: "Add reader.py with tests",
+						members: [
+							{ id: "worker-1", role: "worker", brief: "Write reader.py; @verifier when done" },
+							{ id: "verifier", role: "verifier", brief: "Run the tests; sign off to @coordinator" },
+						],
+					},
+				};
+			return { text: "The swarm is running." };
+		}
+		if (r.lastUser.includes("Board posts for you")) {
+			if (r.step === 0) return { tool: "swarm_finish", args: { summary: "Verified; merge swarm/worker-1." } };
+			// The delay lands this reply's cost well after results.json is first written, so the exact
+			// totals below hold only if the test waits for the turn to settle.
+			return { text: "Finished.", delayMs: 300 };
+		}
+		return { text: "ok" };
+	}
+	if (r.step === 0) return { tool: "read_board" };
+	const seen = JSON.stringify(r.messages);
+	if (r.member === "worker-1" && r.step === 1 && r.turn === 0) {
+		return { tool: "post_message", args: { text: "reader.py ready on swarm/worker-1, @verifier", kind: "result" } };
+	}
+	// The verifier signs off only once it has read the worker's result.
+	if (r.member === "verifier" && r.step === 1 && seen.includes("reader.py ready") && !seen.includes("signed off")) {
+		return { tool: "post_message", args: { text: "Tests pass. @coordinator signed off." } };
+	}
+	return { tool: "swarm_wait" };
+};
+
+describe("end to end in real Pi", () => {
+	it("plans, approves, hands off, wakes the coordinator and finishes", async () => {
+		const stub = new StubModel(script);
+		const url = await stub.start();
+		const home = mkdtempSync(join(tmpdir(), "swarm-e2e-home-"));
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-e2e-repo-"));
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
+		g("init", "-q", "-b", "main");
+		g("config", "user.email", "t@example.com");
+		g("config", "user.name", "t");
+		writeFileSync(join(cwd, "README.md"), "hi\n");
+		g("add", ".");
+		g("commit", "-qm", "init");
+		// One turn at a time makes the schedule deterministic, so request counts and cost are exact:
+		// planning turn → worker-1 (brief, posts result) → verifier (brief + result in one read, signs
+		// off) → coordinator (finishes). Concurrent late handoffs are covered in controller.test.ts.
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+
+		const child = spawn(
+			process.execPath,
+			[
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-extensions",
+				"-e",
+				resolve("src/index.ts"),
+				"--provider",
+				"huggingface",
+				"--model",
+				"Qwen/Qwen3.8-27B:wafer",
+			],
+			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
+		);
+		const selects: string[] = [];
+		let settled = 0;
+		let stderr = "";
+		child.stderr.on("data", (d) => {
+			stderr += d;
+		});
+		let buf = "";
+		child.stdout.on("data", (d) => {
+			buf += d;
+			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+				const line = buf.slice(0, i);
+				buf = buf.slice(i + 1);
+				let rec: { type?: string; method?: string; id?: string; title?: string; options?: string[] };
+				try {
+					rec = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (rec.type === "agent_settled") settled++;
+				if (rec.type === "extension_ui_request" && rec.method === "select") {
+					selects.push(rec.title ?? "");
+					child.stdin.write(
+						`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
+					);
+				}
+			}
+		});
+		const results = () => {
+			const dir = join(cwd, ".pi", "swarms");
+			if (!existsSync(dir)) return undefined;
+			for (const run of readdirSync(dir)) {
+				const f = join(dir, run, "results.json");
+				if (existsSync(f)) return JSON.parse(readFileSync(f, "utf8"));
+			}
+			return undefined;
+		};
+		try {
+			child.stdin.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/swarm Add reader.py with tests" })}\n`);
+			const end = Date.now() + 90_000;
+			// results.json is written by swarm_finish, before the finishing turn's last reply. Wait for
+			// both coordinator turns (planning, then finishing) to settle so every request has landed.
+			while (!results() || settled < 2) {
+				if (Date.now() > end || child.exitCode !== null)
+					throw new Error(
+						`no results.json or turns still running (${settled} settled); requests ${JSON.stringify(stub.requests.map((r) => [r.member, r.turn, r.step]))}; stderr ${stderr.slice(-1500)}`,
+					);
+				await new Promise((r) => setTimeout(r, 200));
+			}
+			const r = results();
+			expect(selects).toEqual(["Start swarm e2e?"]);
+			expect(r).toMatchObject({ swarm: "e2e", outcome: "done", model: "Qwen/Qwen3.8-27B:wafer", pin: "wafer" });
+			expect(r.members["worker-1"].wakes).toBe(1);
+			expect(r.members.verifier.wakes).toBe(1);
+			expect(r.totals.costUsd).toBeGreaterThan(0);
+			expect(stub.count("worker-1")).toBe(3);
+			expect(stub.count("verifier")).toBe(3);
+			// The coordinator planned (2 requests) and finished after the verifier's mention (2 requests).
+			expect(stub.count("coordinator")).toBe(4);
+			// Exact cost: every stub reply is 1000 in / 100 out at $0.06 / $1.96 per M = $0.000256.
+			// The coordinator's planning turn and the turn that called swarm_finish (whose last reply
+			// lands after results.json is first written) are both counted.
+			const PER = 0.000256;
+			const final = results();
+			expect(final.members.coordinator.costUsd).toBeCloseTo(4 * PER, 9);
+			expect(final.members["worker-1"].costUsd).toBeCloseTo(3 * PER, 9);
+			expect(final.members.verifier.costUsd).toBeCloseTo(3 * PER, 9);
+			expect(final.totals.costUsd).toBeCloseTo(10 * PER, 9);
+			expect(final.members.coordinator.input).toBe(4000);
+		} finally {
+			child.stdin.end();
+			child.kill("SIGTERM");
+			await stub.stop();
+		}
+	}, 120_000);
+});

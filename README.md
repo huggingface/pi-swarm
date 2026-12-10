@@ -4,7 +4,7 @@ A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task
 
 The design is in [docs/PLAN.md](docs/PLAN.md).
 
-> **Status: M0 UI shell.** `/swarm` and its four screens work in Pi, driven by fixture data. Nothing is spawned and no model is called by the extension yet. The controller, board and workers arrive in M1.
+> **Status: M1 hosted swarm.** `/swarm <goal>` plans with your session's model, and Start spawns one Pi child per worker and verifier on the same model and provider pin. The Qwen3.8-27B provider campaign is next.
 
 ![The running tray above the editor](docs/screens/7b-running.png)
 
@@ -31,15 +31,15 @@ pi -e /path/to/pi-swarm --provider huggingface --model Qwen/Qwen3.8-27B:wafer
 
 ## Commands
 
-| Command                                     | Does                                                                                                                           |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `/swarm <goal>`                             | Shows the plan (members, workspaces, model, merge policy, cost) and asks to start, edit a brief or switch to a shared checkout |
-| `/swarm board` or `alt+s`                   | Opens the board: roster, numbered posts and the selected message                                                               |
-| `/swarm status`                             | Prints members, tokens and cost into the transcript                                                                            |
-| `/swarm triage` or `alt+t`                  | Opens stall triage when the monitor has flagged a member                                                                       |
-| `/swarm stop [@member]`                     | Stops the swarm, or one member; the board and worktrees are kept                                                               |
-| `alt+w`                                     | Hides or shows the tray                                                                                                        |
-| `/swarm demo <plan\|running\|board\|stall>` | Loads a fixture scene                                                                                                          |
+| Command                                     | Does                                                                                                                     |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `/swarm <goal>`                             | Asks the model to propose a plan (`swarm_plan`), shows it and asks to start, edit a brief or switch to a shared checkout |
+| `/swarm board` or `alt+s`                   | Opens the board: roster, numbered posts and the selected message                                                         |
+| `/swarm status`                             | Prints members, tokens and cost into the transcript                                                                      |
+| `/swarm triage` or `alt+t`                  | Opens stall triage when the monitor has flagged a member                                                                 |
+| `/swarm stop [@member]`                     | Stops the swarm, or one member; the board and worktrees are kept                                                         |
+| `alt+w`                                     | Hides or shows the tray                                                                                                  |
+| `/swarm demo <plan\|running\|board\|stall>` | Loads a fixture scene                                                                                                    |
 
 In the board: `↑↓` select, `enter` expand, `f` follow, `p` filter by member, `tab` switch to the roster, `o` open a member, `n` nudge, `esc` back.
 
@@ -61,7 +61,18 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 - `userPosts`: `via-coordinator` (you talk to the coordinator, which relays) or `direct` (the board also lets you post).
 - `stallTriage`: `shortcut` (an alert plus `alt+t`) or `auto-open`.
 - `maxActiveTurns`: member turns in flight at once, coordinator included.
-- `budgetUsd`: optional cost cap shown in the tray; M1 stops dispatching at it.
+- `budgetUsd`: optional cost cap. No new member turn starts once the spend so far plus a reserve for every turn in flight would reach it; held wakes are reported on the board.
+
+## How a run works
+
+1. `/swarm <goal>` sends a planning prompt. The model calls `swarm_plan` with workers and a verifier; you approve the card.
+2. Start creates a git worktree and branch (`swarm/<run-id>/<member>`, from the current HEAD) per editing worker, and a detached scratch checkout for the verifier, which gets no file-editing tools. It spawns `pi --mode rpc` children on the session's model and posts each brief to the board. Your session is `@coordinator`.
+3. Members coordinate with three tools: `post_message`, `read_board`, and `swarm_wait`, which parks a member as its final call. Parked members make no model calls. An `@mention` of a roster member queues one wake; mentions inside code and unknown names wake nobody. At most `maxActiveTurns` turns run at once, your session's included.
+4. Posts that mention `@coordinator` arrive in your session as messages. They start a turn only when the turn limit and budget allow, and join a turn already running otherwise. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
+5. The rule-based monitor checks every 30 s, retries missed wakes and alerts once per blocker (silent member others wait on, repeated failing tool call, mention left unread, nobody runnable). Triage can deliver unread posts, nudge, compact, or replace the member from its brief.
+6. `swarm_finish` or `/swarm stop` ends the run. Clean worktrees are removed, and dirty ones and all branches are kept.
+
+Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens, cost, wakes, tool errors, stalls, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
 
 ## Screens
 
@@ -69,14 +80,23 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 | --------------------------------- | ----------------------------------- | ------------------------------------- |
 | ![Plan](docs/screens/7a-plan.png) | ![Board](docs/screens/7c-board.png) | ![Triage](docs/screens/7d-triage.png) |
 
-These are real Pi 1.9.0 captures. `npm run capture` regenerates them: it runs Pi in a pseudo-terminal with a stub router standing in for `router.huggingface.co`, so it makes no network calls. It needs `node-pty`, `@xterm/headless` and `playwright-core` installed where you run it (`npm i --no-save node-pty @xterm/headless playwright-core`) and a Chromium (`CHROMIUM_PATH` or `PLAYWRIGHT_BROWSERS_PATH`).
+These are real Pi 1.9.0 captures of the fixture scenes (`/swarm demo …`). `npm run capture` regenerates them: it runs Pi in a pseudo-terminal with a stub router standing in for `router.huggingface.co`, so it makes no network calls. It needs `node-pty`, `@xterm/headless` and `playwright-core` installed where you run it (`npm i --no-save node-pty @xterm/headless playwright-core`) and a Chromium (`CHROMIUM_PATH` or `PLAYWRIGHT_BROWSERS_PATH`).
 
 ## Development
 
 ```bash
 npm run lint       # biome
 npm run typecheck  # tsc
-npm test           # vitest, including a load check in real Pi (RPC mode, no model calls)
+npm test           # vitest: unit tests, plus real Pi children against a scripted stub model
 ```
 
-Source layout: `src/index.ts` registers the command, shortcuts and renderers; `src/ui/` holds the screens as pure functions of a `SwarmSnapshot`; `src/source.ts` is the seam where the M1 controller replaces the fixtures in `src/fixtures/`; `src/policy.ts` holds the settings above.
+The integration tests point Pi's `huggingface` provider at a local stub through a temporary `models.json`, so CI makes no paid calls.
+
+Source layout:
+
+- `src/index.ts`: the command, shortcuts, renderers and coordinator tools.
+- `src/member.ts`: the extension each member child loads.
+- `src/controller/`: children, wakes, worktrees and the monitor.
+- `src/board/`: the board store, @mention parsing and the socket.
+- `src/ui/`: the screens, as pure functions of a `SwarmSnapshot`. They read it through `src/source.ts` from the controller or the fixtures in `src/fixtures/`.
+- `src/policy.ts`: the settings above.

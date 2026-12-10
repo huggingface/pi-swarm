@@ -1,0 +1,486 @@
+// End-to-end tests of the controller with real Pi children and a scripted stub model.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SwarmController } from "../src/controller/controller.ts";
+import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
+import type { BoardEntry, HostedModel, SwarmPlan } from "../src/types.ts";
+import { type Script, StubModel } from "./helpers/stub-model.ts";
+
+const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+const MEMBER_EXT = resolve("src/member.ts");
+const MODEL: HostedModel = {
+	provider: "huggingface",
+	model: "Qwen/Qwen3.8-27B",
+	pin: "wafer",
+	route: "HF router",
+	contextWindow: 262144,
+	maxOutputTokens: 32768,
+	price: { input: 0.06, output: 1.96 },
+};
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(cond: () => boolean, ms = 30_000, what = "condition"): Promise<void> {
+	const end = Date.now() + ms;
+	while (!cond()) {
+		if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+		await sleep(50);
+	}
+}
+
+// A test can take over the script for some requests.
+let hook: ((r: Parameters<Script>[0]) => ReturnType<Script> | undefined) | undefined;
+
+// Each member: read the board, post its handoff, then park.
+const script: Script = (r) => {
+	const h = hook?.(r);
+	if (h) return h;
+	if (r.member === "worker-1") {
+		if (r.step === 0) return { tool: "read_board" };
+		if (r.step === 1 && r.turn === 0)
+			return {
+				tool: "post_message",
+				args: { text: "Reader done on swarm/worker-1, @verifier please check", kind: "result" },
+			};
+		return { tool: "swarm_wait", args: { reason: "verifier" } };
+	}
+	if (r.member === "verifier") {
+		if (r.step === 0) return { tool: "read_board" };
+		if (r.step === 1 && r.turn === 0)
+			return { tool: "post_message", args: { text: "Tests pass. @coordinator signed off." } };
+		return { tool: "swarm_wait" };
+	}
+	return { text: "?" };
+};
+
+let stub: StubModel;
+let home: string;
+
+function repo(): string {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-repo-"));
+	const g = (...a: string[]) => execFileSync("git", a, { cwd: dir, stdio: "pipe" });
+	g("init", "-q", "-b", "main");
+	g("config", "user.email", "t@example.com");
+	g("config", "user.name", "t");
+	writeFileSync(join(dir, "README.md"), "hi\n");
+	g("add", ".");
+	g("commit", "-qm", "init");
+	return dir;
+}
+
+function plan(): SwarmPlan {
+	return {
+		id: "t",
+		goal: "test goal",
+		model: MODEL,
+		boardPath: ".pi/swarms/t/",
+		members: [
+			{ id: "coordinator", role: "coordinator", workspace: { kind: "session" }, brief: "coordinate" },
+			{
+				id: "worker-1",
+				role: "worker",
+				workspace: { kind: "worktree", branch: "swarm/worker-1" },
+				brief: "Build reader.py",
+			},
+			{ id: "verifier", role: "verifier", workspace: { kind: "readonly" }, brief: "Verify worker-1" },
+			{ id: "monitor", role: "monitor", workspace: { kind: "none" }, brief: "rules" },
+		],
+	};
+}
+
+function controller(
+	cwd: string,
+	policy: Partial<SwarmPolicy> = {},
+	mentions: BoardEntry[] = [],
+	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
+) {
+	const c: SwarmController = new SwarmController({
+		cwd,
+		plan: plan(),
+		policy: { ...DEFAULT_POLICY, ...policy },
+		pi: { command: process.execPath, args: [CLI] },
+		memberExtension: MEMBER_EXT,
+		env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+		monitorIntervalMs: 60_000,
+		onCoordinatorMention: (e, o) => {
+			mentions.push(...e);
+			if (onMention) onMention(e, o);
+			// No session here: without a custom handler, an admitted coordinator turn settles at once.
+			else if (o.triggerTurn) setTimeout(() => c.setCoordinatorBusy(false), 0);
+		},
+	});
+	return c;
+}
+
+beforeAll(async () => {
+	stub = new StubModel(script);
+	const url = await stub.start();
+	home = mkdtempSync(join(tmpdir(), "swarm-home-"));
+	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+	writeFileSync(
+		join(home, ".pi", "agent", "models.json"),
+		JSON.stringify({
+			providers: {
+				huggingface: {
+					baseUrl: url,
+					models: [
+						{
+							id: "Qwen/Qwen3.8-27B:wafer",
+							name: "Qwen/Qwen3.8-27B:wafer",
+							reasoning: false,
+							input: ["text"],
+							contextWindow: 262144,
+							maxTokens: 32768,
+							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+						},
+					],
+				},
+			},
+		}),
+	);
+});
+
+afterAll(async () => {
+	await stub?.stop();
+});
+
+describe("SwarmController with real Pi children", () => {
+	it("briefs, hands off on mentions, parks with no requests, and cleans up", async () => {
+		const cwd = repo();
+		const mentions: BoardEntry[] = [];
+		const c = controller(cwd, {}, mentions);
+		await c.start();
+		try {
+			// worker-1 reads its brief and hands off to the verifier, which signs off to the coordinator.
+			await until(() => mentions.length > 0, 20_000, "coordinator mention").catch((e) => {
+				console.log(
+					"DEBUG",
+					JSON.stringify(
+						{
+							posts: c.board.entries,
+							members: c.snapshot().members.map((m) => [m.id, m.state, m.activity, m.wakes]),
+							reqs: stub.requests.map((r) => [r.member, r.turn, r.step]),
+						},
+						null,
+						1,
+					),
+				);
+				throw e;
+			});
+			expect(mentions[0]).toMatchObject({ from: "verifier", to: ["coordinator"] });
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 20_000, "park");
+			const texts = c.board.entries.map((e) => `${e.from}:${e.kind}`);
+			expect(texts).toEqual(
+				expect.arrayContaining(["coordinator:brief", "worker-1:result", "verifier:message", "system:system"]),
+			);
+
+			// Parked members make no requests.
+			const parked = stub.requests.length;
+			await sleep(1500);
+			expect(stub.requests.length).toBe(parked);
+
+			// Unknown names and mentions inside code wake nobody.
+			c.post({ text: "@ghost should not wake, nor `@worker-1` in code" });
+			await sleep(1000);
+			expect(stub.requests.length).toBe(parked);
+
+			// A repeated mention gives one wake.
+			const wakes = c.snapshot().members.find((m) => m.id === "worker-1")!.wakes;
+			c.post({ text: "@worker-1 one more thing" });
+			c.post({ text: "@worker-1 and another" });
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.wakes > wakes, 20_000, "wake");
+			await until(
+				() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"),
+				20_000,
+				"park 2",
+			);
+			await sleep(500);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(wakes + 1);
+
+			const w1 = c.snapshot().members.find((m) => m.id === "worker-1")!;
+			expect(w1.usage.input).toBeGreaterThan(0);
+			expect(w1.usage.costUsd).toBeGreaterThan(0);
+		} finally {
+			// Leave an edit in the worktree: cleanup must keep it.
+			const wt = join(c.runDir, "worktrees", "worker-1");
+			if (existsSync(wt)) writeFileSync(join(wt, "draft.py"), "x = 1\n");
+			const results = await c.finish("All done");
+			expect(results.outcome).toBe("done");
+			expect(results.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
+			expect(readFileSync(join(wt, "draft.py"), "utf8")).toBe("x = 1\n");
+		}
+		const saved = JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"));
+		expect(saved).toMatchObject({ outcome: "done", model: "Qwen/Qwen3.8-27B:wafer", pin: "wafer" });
+		expect(saved.members["worker-1"].wakes).toBeGreaterThanOrEqual(2);
+		expect(existsSync(join(c.runDir, "board.jsonl"))).toBe(true);
+		expect(existsSync(join(c.runDir, "plan.json"))).toBe(true);
+		expect(existsSync(join(c.runDir, "members.json"))).toBe(true);
+		expect(
+			c
+				.snapshot()
+				.members.filter((m) => m.role === "worker")
+				.every((m) => m.state === "stopped"),
+		).toBe(true);
+	}, 120_000);
+
+	it("a mention that races with parking is handed over instead of parked", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		let raced = false;
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) {
+				// The coordinator posts after worker-1 read the board, just before it parks.
+				c.post({ text: "@worker-1 late note: use little-endian" });
+				raced = true;
+				return { tool: "swarm_wait" };
+			}
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => raced, 30_000, "race");
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 2), 20_000, "second park");
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 20_000, "park");
+			await sleep(500);
+			const handed = mine().find((r) => r.member === "worker-1" && r.step === 2)!;
+			const toolText = JSON.stringify(handed.messages.at(-1));
+			expect(toolText).toContain("not parked");
+			expect(toolText).toContain("late note");
+			// Handled inside the same turn: no second wake, nothing left unread.
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(1);
+			expect(c.board.unreadFor("worker-1")).toEqual([]);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a mention between read_board and post_message is not lost when the member parks", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) {
+				// The verifier mentions worker-1 after its read; worker-1 posts its result without reading.
+				c.board.postSync("verifier", { text: "@worker-1 also handle u64" });
+				return { tool: "post_message", args: { text: "Reader done, @verifier" } };
+			}
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 3), 30_000, "second park");
+			const handed = mine().find((r) => r.member === "worker-1" && r.step === 3)!;
+			expect(JSON.stringify(handed.messages.at(-1))).toContain("also handle u64");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a read-only verifier cannot write files or change the user's checkout", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.step === 0) return { tool: "write", args: { path: join(cwd, "hacked.txt"), content: "x" } };
+			if (r.step === 1) return { tool: "bash", args: { command: "echo x > scratch.txt" } };
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 2), 30_000, "verifier done");
+			const after = mine().find((r) => r.member === "verifier" && r.step === 1)!;
+			const writeResult = JSON.stringify(after.messages.at(-1));
+			expect(writeResult).toMatch(/write/i);
+			expect(writeResult).not.toMatch(/Successfully/);
+			expect(existsSync(join(cwd, "hacked.txt"))).toBe(false);
+			// bash runs in the scratch checkout, not the user's.
+			expect(existsSync(join(cwd, "scratch.txt"))).toBe(false);
+			expect(existsSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"))).toBe(true);
+			expect(execFileSync("git", ["status", "--porcelain"], { cwd }).toString()).toBe("");
+		} finally {
+			hook = undefined;
+		}
+		// The verifier's untracked file makes its scratch checkout dirty: teardown keeps it.
+		const results = await c.stop();
+		expect(results.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
+		expect(readFileSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"), "utf8")).toBe("x\n");
+	}, 90_000);
+
+	it("a coordinator already mid-turn holds its slot before members start", async () => {
+		const cwd = repo();
+		const c = controller(cwd, { maxActiveTurns: 1 });
+		const from = stub.requests.length;
+		c.setCoordinatorBusy(true);
+		try {
+			await c.start();
+			await sleep(1500);
+			expect(stub.requests.length).toBe(from);
+			expect(c.snapshot().members.every((m) => m.wakes === 0)).toBe(true);
+			c.setCoordinatorBusy(false);
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.wakes === 1, 20_000, "wake");
+		} finally {
+			await c.stop();
+		}
+	}, 60_000);
+
+	it("coordinator wakes wait for a free turn and respect the budget", async () => {
+		// Budget: a mention of the coordinator is held like any other wake.
+		const held: BoardEntry[] = [];
+		const b = controller(repo(), { budgetUsd: 0.000001 }, held);
+		await b.start();
+		b.board.postSync("worker-1", { text: "@coordinator a question" });
+		await sleep(300);
+		expect(held).toEqual([]);
+		expect(b.board.entries.some((e) => e.text.startsWith("budget:"))).toBe(true);
+		await b.stop();
+
+		// Turn limit: with one turn allowed, the coordinator is woken only when no member runs,
+		// and its reserved slot holds member wakes until its turn settles.
+		const seen: { trigger: boolean; busyChildren: number }[] = [];
+		let c: SwarmController | undefined;
+		c = controller(repo(), { maxActiveTurns: 1 }, [], (_e, o) => {
+			const busy = c!
+				.snapshot()
+				.members.filter((m) => m.role !== "coordinator" && (m.state === "working" || m.state === "tool"));
+			seen.push({ trigger: o.triggerTurn, busyChildren: busy.length });
+		});
+		hook = (r) => {
+			if (r.member === "worker-1" && r.step === 0 && r.turn === 0) return { tool: "read_board", delayMs: 1500 };
+			return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(
+				() => c!.snapshot().members.find((m) => m.id === "worker-1")!.state === "working",
+				20_000,
+				"w1 working",
+			);
+			c.board.postSync("worker-1", { text: "@coordinator quick question" });
+			await sleep(300);
+			expect(seen).toEqual([]);
+			await until(() => seen.length > 0, 30_000, "coordinator wake");
+			expect(seen[0]).toEqual({ trigger: true, busyChildren: 0 });
+			const wakes = c.snapshot().members.find((m) => m.id === "worker-1")!.wakes;
+			c.board.postSync("verifier", { text: "@worker-1 one more" });
+			await sleep(1000);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(wakes);
+			c.setCoordinatorBusy(false);
+			await until(() => c!.snapshot().members.find((m) => m.id === "worker-1")!.wakes === wakes + 1, 20_000, "rewake");
+			// A coordinator already mid-turn takes new posts as follow-ups, without a new turn.
+			c.setCoordinatorBusy(true);
+			c.board.postSync("verifier", { text: "@coordinator fyi" });
+			expect(seen.at(-1)).toEqual({ trigger: false, busyChildren: expect.any(Number) });
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 120_000);
+
+	it("removes clean worktrees on stop and keeps the branch", async () => {
+		const cwd = repo();
+		const c = controller(cwd, { budgetUsd: 0.000001 });
+		await c.start();
+		// The budget is too small for any turn: wakes are held and a notice is posted.
+		await until(() => c.board.entries.some((e) => e.text.startsWith("budget:")), 10_000, "budget notice");
+		expect(c.snapshot().members.every((m) => m.wakes === 0)).toBe(true);
+		const results = await c.stop();
+		expect(results.outcome).toBe("stopped");
+		// worker-1's clean worktree and the verifier's scratch checkout.
+		expect(results.worktrees.removed).toHaveLength(2);
+		const branch = c.plan.members.find((m) => m.id === "worker-1")!.workspace.branch!;
+		expect(branch).toBe(`swarm/${c.runId}/worker-1`);
+		expect(execFileSync("git", ["branch", "--list", branch], { cwd }).toString()).toContain(branch);
+	}, 60_000);
+
+	it("a second run branches from the current main, even after a dirty teardown", async () => {
+		const cwd = repo();
+		const a = controller(cwd, { budgetUsd: 0.000001 });
+		await a.start();
+		writeFileSync(join(a.runDir, "worktrees", "worker-1", "draft.py"), "x = 1\n");
+		expect((await a.stop()).worktrees.kept).toHaveLength(1);
+		// main moves on after run A.
+		writeFileSync(join(cwd, "later.txt"), "later\n");
+		execFileSync("git", ["add", "."], { cwd });
+		execFileSync("git", ["commit", "-qm", "later"], { cwd });
+		const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd }).toString().trim();
+		const b = controller(cwd, { budgetUsd: 0.000001 });
+		await b.start();
+		try {
+			expect(b.runId).not.toBe(a.runId);
+			const wt = join(b.runDir, "worktrees", "worker-1");
+			expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt }).toString().trim()).toBe(head);
+			// Run A's dirty edit is untouched.
+			expect(readFileSync(join(a.runDir, "worktrees", "worker-1", "draft.py"), "utf8")).toBe("x = 1\n");
+		} finally {
+			await b.stop();
+		}
+	}, 60_000);
+
+	it("an invalid executable fails start promptly instead of hanging", async () => {
+		const cwd = repo();
+		const c = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY },
+			pi: { command: join(cwd, "no-such-pi"), args: [] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+		});
+		const t0 = Date.now();
+		await expect(c.start()).rejects.toThrow(/Could not start/);
+		expect(Date.now() - t0).toBeLessThan(10_000);
+		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
+	}, 30_000);
+
+	it("a partial start failure stops the healthy sibling and cleans up", async () => {
+		const cwd = repo();
+		const c = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY },
+			pi: (m) =>
+				m.id === "verifier"
+					? { command: join(cwd, "no-such-pi"), args: [] }
+					: { command: process.execPath, args: [CLI] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+		});
+		await expect(c.start()).rejects.toThrow(/@verifier/);
+		const w1 = c.snapshot().members.find((m) => m.id === "worker-1")!;
+		expect(["stopped", "killed"]).toContain(w1.state);
+		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
+	}, 60_000);
+
+	it("tears down on a failed spawn and records the failure", async () => {
+		const cwd = repo();
+		const c = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY },
+			pi: { command: process.execPath, args: [join(cwd, "missing-cli.js")] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+		});
+		await expect(c.start()).rejects.toThrow(/Could not start/);
+		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
+	}, 30_000);
+});

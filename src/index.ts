@@ -1,13 +1,19 @@
+// Pi /swarm extension: the coordinator side, loaded into the user's own Pi session.
+// `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
+// controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
 import { randomUUID } from "node:crypto";
-// Pi /swarm extension: coordinator-side entry point.
-// M0 drives every screen from fixtures; the controller (M1) plugs in behind SwarmSource.
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, Markdown, type TUI } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
+import { formatEntry, formatPage } from "./member.ts";
+import { buildPlan, hostedModelFrom, type PlanInput, planningPrompt, type SessionModel } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
-import { FixtureSource } from "./source.ts";
-import type { SwarmPlan, SwarmSnapshot } from "./types.ts";
+import { FixtureSource, type SwarmSource } from "./source.ts";
+import type { BoardEntry, MemberId, StallReport, SwarmPlan, SwarmSnapshot, Usage } from "./types.ts";
 import { BoardView } from "./ui/board.ts";
 import { defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
@@ -17,6 +23,7 @@ import { TriageView } from "./ui/triage.ts";
 
 const WIDGET = "swarm-tray";
 const STATUS = "swarm";
+const COORDINATOR_TOOLS = ["post_message", "read_board", "swarm_finish"];
 
 export const SUBCOMMANDS: readonly { name: string; description: string }[] = [
 	{ name: "board", description: "Open the swarm board (alt+s)" },
@@ -40,303 +47,652 @@ interface PlanDetails {
 	cardId: string;
 }
 
-export default function swarmExtension(pi: ExtensionAPI): void {
-	let policy: SwarmPolicy = { ...DEFAULT_POLICY };
-	const source = new FixtureSource();
-	const startedCards = new Set<string>();
-	let trayHidden = false;
-	let trayTui: TUI | undefined;
-	let uiCtx: ExtensionContext | undefined;
+/** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
+export interface LiveSwarm extends SwarmSource {
+	readonly runId: string;
+	snapshot(): SwarmSnapshot;
+	start(): Promise<void>;
+	stop(): Promise<{ totals: Usage; outcome: string }>;
+	finish(summary: string): Promise<{ totals: Usage; outcome: string }>;
+	stopMember(id: MemberId): Promise<string>;
+	post(draft: { to?: string[]; text: string; kind?: "message" | "result"; ref?: number }): BoardEntry;
+	read(since: number | undefined, limit?: number): { entries: BoardEntry[]; last: number };
+	postAsUser(text: string): BoardEntry;
+	deliver(id: MemberId): Promise<string>;
+	nudge(id: MemberId): string;
+	compact(id: MemberId): Promise<string>;
+	replace(id: MemberId): Promise<string>;
+	recent(id: MemberId): string[];
+	setCoordinatorBusy(busy: boolean): void;
+	recordCoordinatorUsage(delta: Usage): void;
+}
 
-	const snapshot = (): SwarmSnapshot | undefined => source.snapshot();
-	const active = (): SwarmSnapshot | undefined => {
-		const s = snapshot();
-		return s && s.phase !== "planned" ? s : undefined;
-	};
+export type SwarmFactory = (
+	opts: Pick<ControllerOptions, "cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice">,
+) => LiveSwarm;
 
-	// Keep the tray and footer status in step with the source.
-	source.subscribe(() => {
-		const ctx = uiCtx;
-		if (!ctx?.hasUI) return;
-		const snap = active();
-		if (!snap) {
-			ctx.ui.setWidget(WIDGET, undefined);
-			ctx.ui.setStatus(STATUS, undefined);
-			return;
-		}
-		ctx.ui.setStatus(STATUS, statusText(ctx.ui.theme, snap));
-		trayTui?.requestRender();
+/** How to launch Pi for members: the running Pi's own runtime and CLI script. */
+export function piCommand(): { command: string; args: string[] } {
+	const override = process.env.PI_SWARM_PI;
+	if (override)
+		return /\.(c|m)?js$/.test(override)
+			? { command: process.execPath, args: [override] }
+			: { command: override, args: [] };
+	const script = process.argv[1] ?? "";
+	return /\.(c|m)?js$/.test(script)
+		? { command: process.execPath, args: [script] }
+		: { command: process.execPath, args: [] };
+}
+
+export const defaultFactory: SwarmFactory = (opts) => {
+	const c = new SwarmController({
+		...opts,
+		pi: piCommand(),
+		memberExtension: fileURLToPath(new URL("./member.ts", import.meta.url)),
 	});
+	return Object.assign(c, {
+		read: (since: number | undefined, limit?: number) =>
+			c.board.readSync(since ?? c.board.cursors.get("coordinator") ?? 0, "coordinator", limit),
+		postAsUser: (text: string) => c.board.postSync("user", { text }),
+	});
+};
 
-	const showTray = (ctx: ExtensionContext) => {
-		if (trayHidden || snapshot()?.phase === "stopped") {
-			ctx.ui.setWidget(WIDGET, undefined);
-			return;
-		}
-		ctx.ui.setWidget(WIDGET, (tui, theme) => {
-			trayTui = tui;
-			return {
-				render: (width: number) => {
-					const snap = active();
-					return snap ? trayLines(kitFor(theme), snap, policy, width) : [];
-				},
-				invalidate() {},
+const text = (t: string) => [{ type: "text" as const, text: t }];
+
+export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
+	return function swarmExtension(pi: ExtensionAPI): void {
+		let policy: SwarmPolicy = { ...DEFAULT_POLICY };
+		const fixture = new FixtureSource();
+		let live: LiveSwarm | undefined;
+		const startedCards = new Set<string>();
+		let trayHidden = false;
+		let trayTui: TUI | undefined;
+		let uiCtx: ExtensionContext | undefined;
+		// The user's session is the coordinator. Its activity is tracked whether or not a swarm runs,
+		// because swarm_plan starts the swarm in the middle of a coordinator turn.
+		let coordinatorActive = false;
+		let turnUsage: Usage = { input: 0, output: 0, costUsd: 0 };
+		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
+		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
+		let usageTarget: LiveSwarm | undefined;
+
+		const source = (): SwarmSource => live ?? fixture;
+		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
+		const active = (): SwarmSnapshot | undefined => {
+			const s = snapshot();
+			return s && s.phase !== "planned" ? s : undefined;
+		};
+		const running = (): LiveSwarm | undefined => {
+			const p = live?.snapshot().phase;
+			return p === "running" || p === "stalled" ? live : undefined;
+		};
+
+		// Keep the tray and footer status in step with whichever source is showing.
+		const refresh = () => {
+			const ctx = uiCtx;
+			if (!ctx?.hasUI) return;
+			const snap = active();
+			if (!snap || snap.phase === "stopped" || snap.phase === "done") {
+				ctx.ui.setWidget(WIDGET, undefined);
+				ctx.ui.setStatus(STATUS, snap ? statusText(ctx.ui.theme, snap) : undefined);
+				return;
+			}
+			ctx.ui.setStatus(STATUS, statusText(ctx.ui.theme, snap));
+			trayTui?.requestRender();
+		};
+		fixture.subscribe(refresh);
+		const subscribeAll = (fn: () => void) => {
+			const a = fixture.subscribe(fn);
+			const b = live?.subscribe(fn);
+			return () => {
+				a();
+				b?.();
 			};
-		});
-	};
+		};
 
-	const requireSwarm = (ctx: ExtensionContext): SwarmSnapshot | undefined => {
-		const snap = active();
-		if (!snap)
-			ctx.ui.notify(
-				"No swarm is running. Start one with /swarm <goal>, or load a fixture with /swarm demo running.",
-				"info",
-			);
-		return snap;
-	};
-
-	pi.on("session_start", (_event, ctx) => {
-		uiCtx = ctx;
-		policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
-	});
-	pi.on("session_shutdown", () => {
-		trayTui = undefined;
-		uiCtx = undefined;
-	});
-
-	// 7a: plan card, drawn as a tool-style box. Collapses to one line once started.
-	pi.registerMessageRenderer<PlanDetails>("swarm-plan", (message, options, theme) => {
-		const plan = message.details?.plan;
-		if (!plan) return undefined;
-		const cardId = message.details?.cardId ?? "";
-		const started = startedCards.has(cardId);
-		const box = new Box(1, 1, (s: string) => theme.bg(started ? "toolSuccessBg" : "toolPendingBg", s));
-		box.addChild({
-			render: (width: number) =>
-				planLines(
-					kitFor(theme),
-					plan,
-					policy,
-					{ expanded: options.expanded, started: startedCards.has(cardId) },
-					width,
-				),
-			invalidate() {},
-		});
-		return box;
-	});
-
-	const runPlan = async (goal: string, ctx: ExtensionContext) => {
-		let plan = source.setScene("plan", { goal }).plan;
-		let cardId = "";
-		for (;;) {
-			const text = planLines(plainKit, plan, policy, { expanded: true, started: false }, 200).join("\n");
-			cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
-			pi.sendMessage<PlanDetails>({
-				customType: "swarm-plan",
-				content: text,
-				display: true,
-				details: { plan, cardId },
-			});
-			const choices = startChoices(plan);
-			const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
-			if (choice === choices[0]) break;
-			if (choice === choices[1]) {
-				const editable = plan.members.filter((m) => m.role !== "monitor");
-				const who = await ctx.ui.select(
-					"Edit whose brief?",
-					editable.map((m) => `@${m.id}`),
-				);
-				const target = editable.find((m) => `@${m.id}` === who);
-				if (!target) continue;
-				const brief = await ctx.ui.editor(`Brief for @${target.id}`, target.brief);
-				if (brief?.trim()) {
-					plan = {
-						...plan,
-						members: plan.members.map((m) => (m.id === target.id ? { ...m, brief: brief.trim() } : m)),
-					};
-				}
-				continue;
+		const showTray = (ctx: ExtensionContext) => {
+			const phase = snapshot()?.phase;
+			if (trayHidden || phase === "stopped" || phase === "done") {
+				ctx.ui.setWidget(WIDGET, undefined);
+				return;
 			}
-			if (choice === choices[2]) {
-				plan = toggleWorkspaces(plan);
-				continue;
-			}
-			source.clear();
-			ctx.ui.notify(`Swarm ${plan.id} cancelled`, "info");
-			return;
-		}
-		startedCards.add(cardId);
-		const snap = source.setScene("running", { plan });
-		trayHidden = false;
-		showTray(ctx);
-		const worktrees = plan.members.filter((m) => m.workspace.kind === "worktree").map((m) => m.workspace.branch);
-		const briefs = snap.posts.filter((p) => p.kind === "brief").map((p) => p.seq);
-		pi.sendMessage({
-			customType: "swarm",
-			content: `**Started ${plan.id}** (fixture) · ${plan.members.filter((m) => m.role === "worker" || m.role === "verifier").length} members on \`${plan.model.model}:${plan.model.pin}\` · ${worktrees.length ? `worktrees ${worktrees.join(", ")}` : "shared checkout"} · briefs posted as #${briefs[0]}–#${briefs[briefs.length - 1]}. Open the board with alt+s.`,
-			display: true,
-		});
-	};
-
-	const openBoard = async (ctx: ExtensionContext) => {
-		const snap = requireSwarm(ctx);
-		if (!snap) return;
-		const view = new BoardView(snap, policy);
-		const action = await ctx.ui.custom<ReturnType<BoardView["handleInput"]>>(
-			(tui, theme, _kb, done) => {
-				const unsubscribe = source.subscribe(() => {
-					const s = active();
-					if (s) view.update(s);
-					tui.requestRender();
-				});
+			ctx.ui.setWidget(WIDGET, (tui, theme) => {
+				trayTui = tui;
 				return {
-					render: (width: number) => view.render(kitFor(theme), width, tui.terminal.rows),
-					handleInput: (data: string) => {
-						const result = view.handleInput(data);
-						if (result) {
-							unsubscribe();
-							done(result);
-						}
-						tui.requestRender();
+					render: (width: number) => {
+						const snap = active();
+						return snap ? trayLines(kitFor(theme), snap, policy, width) : [];
 					},
 					invalidate() {},
 				};
-			},
-			{ overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%" } },
-		);
-		if (!action || action.type === "close") return;
-		if (action.type === "post") {
-			const text = await ctx.ui.input("Post to the board as you", "@worker-1 …");
-			if (text?.trim()) ctx.ui.notify("Fixture mode: posting to the board arrives with the controller (M1).", "info");
-			return;
-		}
-		ctx.ui.notify(
-			action.type === "open"
-				? `Fixture mode: opening @${action.member}'s session arrives with the controller (M1).`
-				: `Fixture mode: would nudge @${action.member} with an @monitor post.`,
-			"info",
-		);
-	};
+			});
+		};
 
-	const openTriage = async (ctx: ExtensionContext) => {
-		const snap = requireSwarm(ctx);
-		if (!snap) return;
-		if (!snap.stall) {
-			ctx.ui.notify("No stall right now. The monitor will alert you if one appears.", "info");
-			return;
-		}
-		const view = new TriageView(snap);
-		const result = await ctx.ui.custom<ReturnType<TriageView["handleInput"]>>((tui, theme, _kb, done) => ({
-			render: (width: number) => view.render(kitFor(theme), width),
-			handleInput: (data: string) => {
-				const r = view.handleInput(data);
-				if (r) done(r);
-				tui.requestRender();
+		const requireSwarm = (ctx: ExtensionContext): SwarmSnapshot | undefined => {
+			const snap = active();
+			if (!snap)
+				ctx.ui.notify(
+					"No swarm is running. Start one with /swarm <goal>, or load a fixture with /swarm demo running.",
+					"info",
+				);
+			return snap;
+		};
+
+		pi.on("session_start", (_event, ctx) => {
+			uiCtx = ctx;
+			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
+		});
+		pi.on("session_shutdown", async () => {
+			trayTui = undefined;
+			uiCtx = undefined;
+			if (running()) await live?.stop();
+		});
+
+		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
+		pi.on("agent_start", () => {
+			coordinatorActive = true;
+			turnUsage = { input: 0, output: 0, costUsd: 0 };
+			usageTarget?.setCoordinatorBusy(true);
+		});
+		pi.on("message_end", (event) => {
+			const msg = (
+				event as { message?: { role?: string; usage?: { input?: number; output?: number; cost?: { total?: number } } } }
+			).message;
+			if (msg?.role !== "assistant" || !msg.usage) return;
+			const delta: Usage = {
+				input: msg.usage.input ?? 0,
+				output: msg.usage.output ?? 0,
+				costUsd: msg.usage.cost?.total ?? 0,
+			};
+			turnUsage = {
+				input: turnUsage.input + delta.input,
+				output: turnUsage.output + delta.output,
+				costUsd: turnUsage.costUsd + delta.costUsd,
+			};
+			usageTarget?.recordCoordinatorUsage(delta);
+		});
+		pi.on("agent_settled", () => {
+			coordinatorActive = false;
+			usageTarget?.setCoordinatorBusy(false);
+			if (!running()) usageTarget = undefined;
+		});
+
+		// 7a: plan card, drawn as a tool-style box. Collapses to one line once started.
+		pi.registerMessageRenderer<PlanDetails>("swarm-plan", (message, options, theme) => {
+			const plan = message.details?.plan;
+			if (!plan) return undefined;
+			const cardId = message.details?.cardId ?? "";
+			const started = startedCards.has(cardId);
+			const box = new Box(1, 1, (s: string) => theme.bg(started ? "toolSuccessBg" : "toolPendingBg", s));
+			box.addChild({
+				render: (width: number) =>
+					planLines(
+						kitFor(theme),
+						plan,
+						policy,
+						{ expanded: options.expanded, started: startedCards.has(cardId) },
+						width,
+					),
+				invalidate() {},
+			});
+			return box;
+		});
+
+		/** Show the plan card and loop on Start / edit / toggle / cancel. Returns the approved plan. */
+		const confirmPlan = async (
+			initial: SwarmPlan,
+			ctx: ExtensionContext,
+		): Promise<{ plan: SwarmPlan; cardId: string } | undefined> => {
+			let plan = initial;
+			for (;;) {
+				const content = planLines(plainKit, plan, policy, { expanded: true, started: false }, 200).join("\n");
+				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
+				pi.sendMessage<PlanDetails>({ customType: "swarm-plan", content, display: true, details: { plan, cardId } });
+				const choices = startChoices(plan);
+				const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
+				if (choice === choices[0]) return { plan, cardId };
+				if (choice === choices[1]) {
+					const editable = plan.members.filter((m) => m.role === "worker" || m.role === "verifier");
+					const who = await ctx.ui.select(
+						"Edit whose brief?",
+						editable.map((m) => `@${m.id}`),
+					);
+					const target = editable.find((m) => `@${m.id}` === who);
+					if (!target) continue;
+					const brief = await ctx.ui.editor(`Brief for @${target.id}`, target.brief);
+					if (brief?.trim()) {
+						plan = {
+							...plan,
+							members: plan.members.map((m) => (m.id === target.id ? { ...m, brief: brief.trim() } : m)),
+						};
+					}
+					continue;
+				}
+				if (choice === choices[2]) {
+					plan = toggleWorkspaces(plan);
+					continue;
+				}
+				ctx.ui.notify(`Swarm ${plan.id} cancelled`, "info");
+				return undefined;
+			}
+		};
+
+		// Fixture flow for /swarm demo plan.
+		const runFixturePlan = async (ctx: ExtensionContext) => {
+			const approved = await confirmPlan(fixture.setScene("plan").plan, ctx);
+			if (!approved) {
+				fixture.clear();
+				return;
+			}
+			startedCards.add(approved.cardId);
+			fixture.setScene("running", { plan: approved.plan });
+			trayHidden = false;
+			showTray(ctx);
+			pi.sendMessage({
+				customType: "swarm",
+				content: `**Started ${approved.plan.id}** (fixture). Open the board with alt+s.`,
+				display: true,
+			});
+		};
+
+		// The controller decides whether a mention may start a coordinator turn (turn limit and budget);
+		// otherwise the posts join the session's current turn as follow-ups.
+		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
+			pi.sendMessage(
+				{
+					customType: "swarm",
+					content: `Board posts for you (@coordinator):\n\n${entries.map(formatEntry).join("\n\n")}`,
+					display: true,
+				},
+				opts.triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
+			);
+		};
+		const onAlert = (stall: StallReport, entry: BoardEntry) => {
+			pi.sendMessage({
+				customType: "swarm",
+				content: `**@${entry.from} → you · #${entry.seq} · ${defaultClock(entry.ts)}** ${entry.text}`,
+				display: true,
+			});
+			if (policy.stallTriage === "auto-open" && uiCtx?.hasUI) void openTriage(uiCtx);
+			void stall;
+		};
+
+		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
+		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
+			const swarm = factory({
+				cwd: ctx.cwd,
+				plan,
+				policy,
+				onCoordinatorMention: onMention,
+				onAlert,
+				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
+			});
+			fixture.clear();
+			live = swarm;
+			swarm.subscribe(refresh);
+			// Reserve the coordinator's slot before members start, and charge the planning turn so far.
+			usageTarget = swarm;
+			swarm.setCoordinatorBusy(coordinatorActive);
+			swarm.recordCoordinatorUsage(turnUsage);
+			await swarm.start();
+			startedCards.add(cardId);
+			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...COORDINATOR_TOOLS])]);
+			trayHidden = false;
+			if (ctx.hasUI) showTray(ctx);
+			refresh();
+			const snap = swarm.snapshot();
+			const briefs = snap.posts.filter((p) => p.kind === "brief").map((p) => p.seq);
+			return [
+				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
+				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member), read_board to catch up,",
+				`and swarm_finish once @verifier has signed off and you have proposed the merge${policy.merge === "user" ? " for the user to run" : ""}. Do not edit the members' files yourself.`,
+			].join(" ");
+		};
+
+		// ── Coordinator tools ─────────────────────────────────────────────────
+
+		pi.registerTool({
+			name: "swarm_plan",
+			label: "Swarm plan",
+			description:
+				"Propose a swarm for the goal the user gave with /swarm. The user reviews the plan and starts it; members then work in parallel and hand off on a shared board.",
+			promptSnippet: "Propose a swarm plan for the user to approve",
+			promptGuidelines: ["Use swarm_plan only after the user runs /swarm <goal>; call it once with every member."],
+			defaultActive: false,
+			parameters: Type.Object({
+				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
+				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				members: Type.Array(
+					Type.Object({
+						id: Type.String({ description: "e.g. worker-1, verifier" }),
+						role: Type.Union([Type.Literal("worker"), Type.Literal("verifier")]),
+						brief: Type.String({ description: "Owner, files, success criteria, who to @mention when done" }),
+						workspace: Type.Optional(
+							Type.Union([Type.Literal("worktree"), Type.Literal("shared"), Type.Literal("readonly")], {
+								description: "worktree (default for workers) or readonly (default for the verifier)",
+							}),
+						),
+					}),
+				),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
+				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
+				if (!ctx.model) throw new Error("No model is selected");
+				const plan = buildPlan(params as PlanInput, hostedModelFrom(ctx.model as unknown as SessionModel));
+				const approved = await confirmPlan(plan, ctx);
+				if (!approved) {
+					return {
+						content: text("The user cancelled the swarm plan. Ask what to change."),
+						details: {},
+						terminate: true,
+					};
+				}
+				try {
+					return { content: text(await startLive(approved.plan, approved.cardId, ctx)), details: {} };
+				} catch (err) {
+					live = undefined;
+					usageTarget = undefined;
+					refresh();
+					throw new Error(`The swarm did not start: ${(err as Error).message}`);
+				}
+			},
+		});
+
+		const needLive = (): LiveSwarm => {
+			const s = running();
+			if (!s) throw new Error("No swarm is running");
+			return s;
+		};
+
+		pi.registerTool({
+			name: "post_message",
+			label: "Post to board",
+			description: "Post to the swarm board as @coordinator. @mention the members who should act on it.",
+			promptGuidelines: ["Use post_message to relay the user's swarm instructions to members, @mentioning them."],
+			defaultActive: false,
+			parameters: Type.Object({
+				text: Type.String(),
+				to: Type.Optional(Type.Array(Type.String())),
+				kind: Type.Optional(Type.Union([Type.Literal("message"), Type.Literal("result")])),
+				ref: Type.Optional(Type.Number()),
+			}),
+			async execute(_id, params) {
+				const e = needLive().post(params);
+				return { content: text(`Posted #${e.seq}${e.to.length ? ` to @${e.to.join(", @")}` : ""}.`), details: {} };
+			},
+		});
+
+		pi.registerTool({
+			name: "read_board",
+			label: "Read board",
+			description: "Read swarm board posts after a post number (default: after your last read).",
+			defaultActive: false,
+			parameters: Type.Object({ after: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()) }),
+			async execute(_id, params) {
+				return { content: text(formatPage(needLive().read(params.after, params.limit))), details: {} };
+			},
+		});
+
+		pi.registerTool({
+			name: "swarm_finish",
+			label: "Finish swarm",
+			description:
+				"End the swarm once the verifier has signed off: stops members, removes clean worktrees (branches stay) and writes results.json.",
+			defaultActive: false,
+			parameters: Type.Object({ summary: Type.String({ description: "What was done and which branches to merge" }) }),
+			async execute(_id, params) {
+				const r = await needLive().finish(params.summary);
+				refresh();
+				return {
+					content: text(
+						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. Branches are kept for the merge.`,
+					),
+					details: {},
+				};
+			},
+		});
+
+		// ── Screens ───────────────────────────────────────────────────────────
+
+		const openMember = (id: MemberId) => {
+			const lines = live?.recent(id) ?? [];
+			pi.appendEntry("swarm-open", { member: id, texts: lines });
+		};
+		pi.registerEntryRenderer<{ member: string; texts: string[] }>("swarm-open", (entry, _o, theme) => ({
+			render: (width: number) => {
+				const d = entry.data;
+				if (!d) return [];
+				const body = d.texts.length ? d.texts.join("\n\n---\n\n") : "_No assistant text yet._";
+				return [
+					theme.fg("accent", theme.bold(`@${d.member} · recent turns`)),
+					...kitFor(theme).markdown(body, width, 1),
+				];
 			},
 			invalidate() {},
 		}));
-		if (!result || result.type === "later") return;
-		if (result.type === "board") return openBoard(ctx);
-		ctx.ui.notify(`Fixture mode: would run "${result.action.label}" (${result.action.description}).`, "info");
-	};
 
-	const showStatus = (ctx: ExtensionContext) => {
-		const snap = requireSwarm(ctx);
-		if (!snap) return;
-		pi.appendEntry("swarm-status", { at: snap.now });
-	};
-	pi.registerEntryRenderer("swarm-status", (_entry, _options, theme) => ({
-		render: (width: number) => {
-			const snap = active();
-			return snap ? trayLines(kitFor(theme), snap, policy, width) : [theme.fg("muted", "no swarm running")];
-		},
-		invalidate() {},
-	}));
-
-	const loadScene = async (scene: Scene, ctx: ExtensionContext) => {
-		if (scene === "plan") return runPlan("", ctx);
-		const snap = source.setScene(scene);
-		trayHidden = false;
-		showTray(ctx);
-		if (scene === "board") return openBoard(ctx);
-		if (scene === "stall" && snap.stall) {
-			const stall = snap.stall;
-			pi.sendMessage({
-				customType: "swarm",
-				content: `**@monitor → you · #${stall.alertSeq} · ${defaultClock(stall.detectedAt)}** ${snap.posts.find((p) => p.seq === stall.alertSeq)?.text ?? ""} Rules hit: ${stall.rules.join(", ")}. Press alt+t or run /swarm triage.`,
-				display: true,
-			});
-			if (policy.stallTriage === "auto-open") await openTriage(ctx);
-		}
-	};
-
-	const stop = (arg: string, ctx: ExtensionContext) => {
-		const snap = requireSwarm(ctx);
-		if (!snap) return;
-		const member = arg.replace(/^@/, "").trim();
-		if (member) {
-			if (!source.stop(member)) ctx.ui.notify(`No stoppable member @${member}`, "warning");
-			else ctx.ui.notify(`Stopped @${member} (fixture)`, "info");
-			return;
-		}
-		source.stop();
-		ctx.ui.setWidget(WIDGET, undefined);
-		ctx.ui.notify(`Stopped ${snap.plan.id} (fixture). The board and worktrees are kept.`, "info");
-	};
-
-	pi.registerCommand("swarm", {
-		description: "Plan and start a swarm: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>",
-		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
-			const [sub, rest] = prefix.split(/\s+/, 2);
-			if (sub === "demo" && rest !== undefined) {
-				return SCENES.filter((s) => s.startsWith(rest)).map((s) => ({ value: `demo ${s}`, label: s }));
+		const openBoard = async (ctx: ExtensionContext) => {
+			const snap = requireSwarm(ctx);
+			if (!snap) return;
+			const view = new BoardView(snap, policy);
+			const action = await ctx.ui.custom<ReturnType<BoardView["handleInput"]>>(
+				(tui, theme, _kb, done) => {
+					const unsubscribe = subscribeAll(() => {
+						const s = active();
+						if (s) view.update(s);
+						tui.requestRender();
+					});
+					return {
+						render: (width: number) => view.render(kitFor(theme), width, tui.terminal.rows),
+						handleInput: (data: string) => {
+							const result = view.handleInput(data);
+							if (result) {
+								unsubscribe();
+								done(result);
+							}
+							tui.requestRender();
+						},
+						invalidate() {},
+					};
+				},
+				{ overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%" } },
+			);
+			if (!action || action.type === "close") return;
+			const swarm = running();
+			if (action.type === "post") {
+				const msg = await ctx.ui.input("Post to the board as you", "@worker-1 …");
+				if (!msg?.trim()) return;
+				if (swarm) ctx.ui.notify(`Posted #${swarm.postAsUser(msg).seq}`, "info");
+				else ctx.ui.notify("Fixture mode: nothing is posted.", "info");
+				return;
 			}
-			const items = SUBCOMMANDS.filter((c) => c.name.startsWith(prefix)).map((c) => ({
-				value: c.name,
-				label: c.name,
-				description: c.description,
+			if (!swarm) {
+				ctx.ui.notify(`Fixture mode: would ${action.type} @${action.member}.`, "info");
+				return;
+			}
+			if (action.type === "open") openMember(action.member);
+			else ctx.ui.notify(swarm.nudge(action.member), "info");
+		};
+
+		const openTriage = async (ctx: ExtensionContext) => {
+			const snap = requireSwarm(ctx);
+			if (!snap) return;
+			if (!snap.stall) {
+				ctx.ui.notify("No stall right now. The monitor will alert you if one appears.", "info");
+				return;
+			}
+			const view = new TriageView(snap);
+			const result = await ctx.ui.custom<ReturnType<TriageView["handleInput"]>>((tui, theme, _kb, done) => ({
+				render: (width: number) => view.render(kitFor(theme), width),
+				handleInput: (data: string) => {
+					const r = view.handleInput(data);
+					if (r) done(r);
+					tui.requestRender();
+				},
+				invalidate() {},
 			}));
-			return items.length ? items : null;
-		},
-		handler: async (args, ctx) => {
-			uiCtx = ctx;
-			const [sub = "", ...restParts] = args.trim().split(/\s+/);
-			const rest = restParts.join(" ");
-			switch (sub) {
-				case "":
-					if (active()) return showStatus(ctx);
-					ctx.ui.notify("Usage: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>", "info");
-					return;
-				case "board":
-					return openBoard(ctx);
-				case "status":
-					return showStatus(ctx);
-				case "triage":
-					return openTriage(ctx);
-				case "stop":
-					return stop(rest, ctx);
-				case "demo": {
-					const scene = (rest || "running") as Scene;
-					if (!SCENES.includes(scene)) {
-						ctx.ui.notify(`Unknown scene "${rest}". Pick one of: ${SCENES.join(", ")}`, "warning");
-						return;
-					}
-					return loadScene(scene, ctx);
-				}
-				default:
-					return runPlan(args.trim(), ctx);
+			if (!result || result.type === "later") return;
+			if (result.type === "board") return openBoard(ctx);
+			const swarm = running();
+			const member = snap.stall.member;
+			if (!swarm) {
+				ctx.ui.notify(`Fixture mode: would run "${result.action.label}" (${result.action.description}).`, "info");
+				return;
 			}
-		},
-	});
+			try {
+				const key = result.action.key;
+				if (key === "o") return openMember(member);
+				const msg =
+					key === "d"
+						? await swarm.deliver(member)
+						: key === "n"
+							? swarm.nudge(member)
+							: key === "c"
+								? await swarm.compact(member)
+								: key === "k"
+									? await swarm.replace(member)
+									: `Unknown action ${key}`;
+				ctx.ui.notify(msg, "info");
+			} catch (err) {
+				ctx.ui.notify(`${result.action.label} failed: ${(err as Error).message}`, "error");
+			}
+		};
 
-	pi.registerShortcut("alt+s", { description: "Open the swarm board", handler: async (ctx) => openBoard(ctx) });
-	pi.registerShortcut("alt+t", { description: "Open swarm stall triage", handler: async (ctx) => openTriage(ctx) });
-	pi.registerShortcut("alt+w", {
-		description: "Hide or show the swarm tray",
-		handler: async (ctx) => {
-			if (!active()) return;
-			trayHidden = !trayHidden;
+		const showStatus = (ctx: ExtensionContext) => {
+			const snap = requireSwarm(ctx);
+			if (!snap) return;
+			pi.appendEntry("swarm-status", { at: snap.now });
+		};
+		pi.registerEntryRenderer("swarm-status", (_entry, _options, theme) => ({
+			render: (width: number) => {
+				const snap = active();
+				return snap ? trayLines(kitFor(theme), snap, policy, width) : [theme.fg("muted", "no swarm running")];
+			},
+			invalidate() {},
+		}));
+
+		const loadScene = async (scene: Scene, ctx: ExtensionContext) => {
+			if (running()) {
+				ctx.ui.notify("A swarm is running; stop it before loading a demo scene.", "warning");
+				return;
+			}
+			live = undefined;
+			if (scene === "plan") return runFixturePlan(ctx);
+			const snap = fixture.setScene(scene);
+			trayHidden = false;
 			showTray(ctx);
-		},
-	});
+			if (scene === "board") return openBoard(ctx);
+			if (scene === "stall" && snap.stall) {
+				const stall = snap.stall;
+				pi.sendMessage({
+					customType: "swarm",
+					content: `**@monitor → you · #${stall.alertSeq} · ${defaultClock(stall.detectedAt)}** ${snap.posts.find((p) => p.seq === stall.alertSeq)?.text ?? ""} Rules hit: ${stall.rules.join(", ")}. Press alt+t or run /swarm triage.`,
+					display: true,
+				});
+				if (policy.stallTriage === "auto-open") await openTriage(ctx);
+			}
+		};
+
+		const stop = async (arg: string, ctx: ExtensionContext) => {
+			const snap = requireSwarm(ctx);
+			if (!snap) return;
+			const member = arg.replace(/^@/, "").trim();
+			const swarm = running();
+			if (!swarm) {
+				if (member) {
+					if (!fixture.stop(member)) ctx.ui.notify(`No stoppable member @${member}`, "warning");
+					else ctx.ui.notify(`Stopped @${member} (fixture)`, "info");
+					return;
+				}
+				fixture.stop();
+				ctx.ui.setWidget(WIDGET, undefined);
+				ctx.ui.notify(`Stopped ${snap.plan.id} (fixture). The board and worktrees are kept.`, "info");
+				return;
+			}
+			if (member) {
+				ctx.ui.notify(await swarm.stopMember(member), "info");
+				return;
+			}
+			const r = await swarm.stop();
+			if (!coordinatorActive) usageTarget = undefined;
+			ctx.ui.setWidget(WIDGET, undefined);
+			refresh();
+			ctx.ui.notify(
+				`Stopped ${snap.plan.id} · $${r.totals.costUsd.toFixed(3)}. The board, branches and any dirty worktrees are kept.`,
+				"info",
+			);
+		};
+
+		const plan = (goal: string, ctx: ExtensionContext) => {
+			if (running()) {
+				ctx.ui.notify("A swarm is already running. Open it with /swarm board, or stop it with /swarm stop.", "warning");
+				return;
+			}
+			if (!ctx.model) {
+				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
+				return;
+			}
+			pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
+			pi.sendUserMessage(planningPrompt(goal));
+		};
+
+		pi.registerCommand("swarm", {
+			description: "Plan and start a swarm: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>",
+			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+				const [sub, rest] = prefix.split(/\s+/, 2);
+				if (sub === "demo" && rest !== undefined) {
+					return SCENES.filter((s) => s.startsWith(rest)).map((s) => ({ value: `demo ${s}`, label: s }));
+				}
+				const items = SUBCOMMANDS.filter((c) => c.name.startsWith(prefix)).map((c) => ({
+					value: c.name,
+					label: c.name,
+					description: c.description,
+				}));
+				return items.length ? items : null;
+			},
+			handler: async (args, ctx) => {
+				uiCtx = ctx;
+				const [sub = "", ...restParts] = args.trim().split(/\s+/);
+				const rest = restParts.join(" ");
+				switch (sub) {
+					case "":
+						if (active()) return showStatus(ctx);
+						ctx.ui.notify("Usage: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>", "info");
+						return;
+					case "board":
+						return openBoard(ctx);
+					case "status":
+						return showStatus(ctx);
+					case "triage":
+						return openTriage(ctx);
+					case "stop":
+						return stop(rest, ctx);
+					case "demo": {
+						const scene = (rest || "running") as Scene;
+						if (!SCENES.includes(scene)) {
+							ctx.ui.notify(`Unknown scene "${rest}". Pick one of: ${SCENES.join(", ")}`, "warning");
+							return;
+						}
+						return loadScene(scene, ctx);
+					}
+					default:
+						return plan(args.trim(), ctx);
+				}
+			},
+		});
+
+		pi.registerShortcut("alt+s", { description: "Open the swarm board", handler: async (ctx) => openBoard(ctx) });
+		pi.registerShortcut("alt+t", { description: "Open swarm stall triage", handler: async (ctx) => openTriage(ctx) });
+		pi.registerShortcut("alt+w", {
+			description: "Hide or show the swarm tray",
+			handler: async (ctx) => {
+				if (!active()) return;
+				trayHidden = !trayHidden;
+				showTray(ctx);
+			},
+		});
+	};
 }
+
+export default createSwarmExtension();
