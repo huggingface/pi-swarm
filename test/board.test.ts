@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseMentions } from "../src/board/mentions.ts";
 import { BoardClient, BoardServer } from "../src/board/socket.ts";
-import { LocalBoard } from "../src/board/store.ts";
+import { type BoardPage, LocalBoard } from "../src/board/store.ts";
 import type { BoardEntry } from "../src/types.ts";
 
 const ROSTER = ["coordinator", "worker-1", "worker-2", "verifier"];
@@ -91,7 +91,7 @@ describe("board socket", () => {
 		try {
 			const { entry } = await client.request<{ entry: BoardEntry }>({ op: "post", draft: { text: "@verifier ready" } });
 			expect(entry).toMatchObject({ seq: 1, from: "worker-1", to: ["verifier"] });
-			const { page } = await client.request<{ page: { last: number } }>({ op: "read" });
+			const { page } = await client.request<{ page: BoardPage }>({ op: "read" });
 			expect(page.last).toBe(1);
 			await expect(client.request({ op: "post", draft: { to: ["ghost"], text: "x" } })).rejects.toThrow(/ghost/);
 			expect(await client.request({ op: "park" })).toEqual({ parked: true, unread: [] });
