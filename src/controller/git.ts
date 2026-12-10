@@ -24,7 +24,7 @@ export interface Worktree {
 	member: string;
 	branch: string;
 	path: string;
-	/** A detached scratch checkout for a read-only member: removed even when dirty. */
+	/** A detached scratch checkout for a read-only member. Kept like any worktree when dirty. */
 	scratch?: boolean;
 }
 
@@ -51,17 +51,15 @@ export interface CleanupResult {
 	kept: { worktree: Worktree; reason: string }[];
 }
 
-/** Remove clean worktrees; keep dirty or broken ones so no edit is lost. Branches stay either way. */
+/**
+ * Remove clean worktrees; keep dirty or broken ones so no edit is lost, including a read-only
+ * member's scratch checkout (it may hold a report or reproduction). Branches stay either way.
+ */
 export async function cleanupWorktrees(root: string, trees: Worktree[]): Promise<CleanupResult> {
 	const out: CleanupResult = { removed: [], kept: [] };
 	for (const wt of trees) {
 		if (!existsSync(wt.path)) continue;
 		try {
-			if (wt.scratch) {
-				await git(root, "worktree", "remove", "--force", wt.path);
-				out.removed.push(wt);
-				continue;
-			}
 			if (await isDirty(wt.path)) {
 				out.kept.push({ worktree: wt, reason: "uncommitted changes" });
 				continue;

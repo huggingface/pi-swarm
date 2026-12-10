@@ -315,8 +315,11 @@ describe("SwarmController with real Pi children", () => {
 			expect(execFileSync("git", ["status", "--porcelain"], { cwd }).toString()).toBe("");
 		} finally {
 			hook = undefined;
-			await c.stop();
 		}
+		// The verifier's untracked file makes its scratch checkout dirty: teardown keeps it.
+		const results = await c.stop();
+		expect(results.worktrees.kept.map((k) => k.path)).toContain(join(c.runDir, "worktrees", "verifier"));
+		expect(readFileSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"), "utf8")).toBe("x\n");
 	}, 90_000);
 
 	it("a coordinator already mid-turn holds its slot before members start", async () => {
