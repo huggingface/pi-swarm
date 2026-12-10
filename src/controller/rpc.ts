@@ -41,21 +41,35 @@ export class RpcChild {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		this.proc = proc;
+		// Spawn failures (e.g. ENOENT) emit error and close but never exit, so every terminal event
+		// funnels into one idempotent handler that rejects pending commands and resolves termination.
+		let resolveExit: () => void = () => {};
 		this.exitPromise = new Promise((res) => {
-			proc.on("exit", (code) => {
-				this.exited = true;
-				for (const p of this.pending.values()) {
-					clearTimeout(p.timer);
-					p.rej(new Error(`pi exited (${code ?? "signal"})`));
-				}
-				this.pending.clear();
-				this.opts.onExit(code, this.stderr.slice(-2000));
-				res();
-			});
+			resolveExit = res;
 		});
+		const terminate = (code: number | null) => {
+			if (this.exited) return;
+			this.exited = true;
+			for (const p of this.pending.values()) {
+				clearTimeout(p.timer);
+				p.rej(
+					new Error(
+						`pi exited (${code ?? "signal"})${this.stderr ? `: ${this.stderr.trim().split("\n").at(-1)}` : ""}`,
+					),
+				);
+			}
+			this.pending.clear();
+			this.opts.onExit(code, this.stderr.slice(-2000));
+			resolveExit();
+		};
+		proc.on("exit", (code) => terminate(code));
+		proc.on("close", (code) => terminate(code));
 		proc.on("error", (err) => {
 			this.stderr += `\n${err.message}`;
+			// An error after a successful spawn (e.g. a failed kill) is not terminal.
+			if (proc.pid === undefined) terminate(null);
 		});
+		proc.stdin.on("error", () => {});
 		proc.stderr.setEncoding("utf8");
 		proc.stderr.on("data", (d: string) => {
 			this.stderr = (this.stderr + d).slice(-8000);

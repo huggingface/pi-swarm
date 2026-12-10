@@ -28,8 +28,8 @@ export interface ControllerOptions {
 	cwd: string;
 	plan: SwarmPlan;
 	policy: SwarmPolicy;
-	/** How to run Pi: the executable and leading arguments (e.g. node and Pi's cli.js). */
-	pi: { command: string; args: string[] };
+	/** How to run Pi: the executable and leading arguments (e.g. node and Pi's cli.js), or one per member. */
+	pi: PiCommand | ((member: PlanMember) => PiCommand);
 	/** Path to src/member.ts, loaded into every child. */
 	memberExtension: string;
 	env?: NodeJS.ProcessEnv;
@@ -42,6 +42,11 @@ export interface ControllerOptions {
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
 	onNotice?: (text: string) => void;
+}
+
+export interface PiCommand {
+	command: string;
+	args: string[];
 }
 
 interface Member {
@@ -319,8 +324,9 @@ export class SwarmController implements SwarmSource {
 
 	private async spawnChild(m: Member, socket: string): Promise<void> {
 		const { plan } = this.opts;
+		const pi = typeof this.opts.pi === "function" ? this.opts.pi(m.plan) : this.opts.pi;
 		const args = [
-			...this.opts.pi.args,
+			...pi.args,
 			"--mode",
 			"rpc",
 			"--no-extensions",
@@ -340,7 +346,7 @@ export class SwarmController implements SwarmSource {
 		];
 		const gen = m.generation;
 		const child = new RpcChild({
-			command: this.opts.pi.command,
+			command: pi.command,
 			args,
 			cwd: m.cwd,
 			env: { ...process.env, ...this.opts.env, PI_SWARM_SOCKET: socket, PI_SWARM_MEMBER: m.plan.id },

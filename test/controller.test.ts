@@ -291,6 +291,43 @@ describe("SwarmController with real Pi children", () => {
 		expect(execFileSync("git", ["branch", "--list", "swarm/worker-1"], { cwd }).toString()).toContain("swarm/worker-1");
 	}, 60_000);
 
+	it("an invalid executable fails start promptly instead of hanging", async () => {
+		const cwd = repo();
+		const c = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY },
+			pi: { command: join(cwd, "no-such-pi"), args: [] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+		});
+		const t0 = Date.now();
+		await expect(c.start()).rejects.toThrow(/Could not start/);
+		expect(Date.now() - t0).toBeLessThan(10_000);
+		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
+	}, 30_000);
+
+	it("a partial start failure stops the healthy sibling and cleans up", async () => {
+		const cwd = repo();
+		const c = new SwarmController({
+			cwd,
+			plan: plan(),
+			policy: { ...DEFAULT_POLICY },
+			pi: (m) =>
+				m.id === "verifier"
+					? { command: join(cwd, "no-such-pi"), args: [] }
+					: { command: process.execPath, args: [CLI] },
+			memberExtension: MEMBER_EXT,
+			env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+		});
+		await expect(c.start()).rejects.toThrow(/@verifier/);
+		const w1 = c.snapshot().members.find((m) => m.id === "worker-1")!;
+		expect(["stopped", "killed"]).toContain(w1.state);
+		expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(false);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).outcome).toBe("failed");
+	}, 60_000);
+
 	it("tears down on a failed spawn and records the failure", async () => {
 		const cwd = repo();
 		const c = new SwarmController({
