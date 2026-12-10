@@ -525,7 +525,13 @@ describe("SwarmController with real Pi children", () => {
 			await c.start();
 			expect(execFileSync("git", ["branch", "--list", c.branch], { cwd }).toString()).toContain(c.branch);
 			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 3), 30_000, "worker parks");
-			await until(() => mine().some((r) => r.member === "verifier" && r.turn >= 1 && r.step === 1), 30_000, "verifier");
+			// The mention reaches the verifier as a wake after it parks, or handed over in the turn it was
+			// still finishing: either way a later request of its carries the post.
+			await until(
+				() => mine().some((r) => r.member === "verifier" && JSON.stringify(r.messages).includes("landed abc")),
+				30_000,
+				"the verifier to get the post",
+			);
 			const first = mine().find((r) => r.member === "worker-1")!;
 			expect(first.system).toContain(`git push . HEAD:${c.branch}`);
 			expect(first.system).toContain("Your brief: Build reader.py");
