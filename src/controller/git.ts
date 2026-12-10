@@ -26,13 +26,10 @@ export interface Worktree {
 	path: string;
 }
 
-/** Add a worktree on a new branch from HEAD. Reuses one left by an earlier run of the same swarm. */
+/** Add a worktree on a new branch from the current HEAD. Branch names are unique per run. */
 export async function addWorktree(root: string, runDir: string, member: string, branch: string): Promise<Worktree> {
 	const path = join(runDir, "worktrees", member);
-	if (existsSync(path)) return { member, branch, path };
-	const exists = await git(root, "branch", "--list", branch);
-	if (exists) await git(root, "worktree", "add", path, branch);
-	else await git(root, "worktree", "add", "-b", branch, path, "HEAD");
+	await git(root, "worktree", "add", "-b", branch, path, "HEAD");
 	return { member, branch, path };
 }
 

@@ -1,6 +1,7 @@
 // The swarm controller: spawns one persistent `pi --mode rpc` child per worker and verifier,
 // owns the board, wakes members on @mentions, and keeps turns within the policy's limits.
 // The coordinator is the user's own Pi session; its mentions are handed to the extension.
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { type BoardHandler, BoardServer } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
@@ -104,7 +105,8 @@ const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifi
 export const runIdFor = (plan: SwarmPlan, now: number): string => {
 	const d = new Date(now);
 	const p = (n: number) => String(n).padStart(2, "0");
-	return `${plan.id}-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+	const stamp = `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+	return `${plan.id}-${stamp}-${randomBytes(2).toString("hex")}`;
 };
 
 export function memberPrompt(plan: SwarmPlan, m: PlanMember, cwd: string): string {
@@ -133,6 +135,7 @@ export function memberPrompt(plan: SwarmPlan, m: PlanMember, cwd: string): strin
 export class SwarmController implements SwarmSource {
 	readonly runId: string;
 	readonly runDir: string;
+	readonly plan: SwarmPlan;
 	readonly board: LocalBoard;
 	private server: BoardServer;
 	private members = new Map<MemberId, Member>();
@@ -159,6 +162,16 @@ export class SwarmController implements SwarmSource {
 		this.startedAt = this.clock();
 		this.runId = runIdFor(opts.plan, this.startedAt);
 		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
+		// Branches are unique to the run, so a new run never reuses an old base or a retained worktree.
+		this.plan = {
+			...opts.plan,
+			boardPath: `.pi/swarms/${this.runId}/`,
+			members: opts.plan.members.map((m) =>
+				m.workspace.kind === "worktree"
+					? { ...m, workspace: { ...m.workspace, branch: `swarm/${this.runId}/${m.id}` } }
+					: m,
+			),
+		};
 		const roster = opts.plan.members.filter((m) => m.role !== "monitor").map((m) => m.id);
 		if (!roster.includes("coordinator")) roster.unshift("coordinator");
 		if (opts.plan.members.some((m) => m.role === "monitor")) roster.push("monitor");
@@ -171,7 +184,7 @@ export class SwarmController implements SwarmSource {
 
 	snapshot(): SwarmSnapshot {
 		const now = this.clock();
-		const plan = { ...this.opts.plan, boardPath: `.pi/swarms/${this.runId}/` };
+		const plan = this.plan;
 		const views: MemberView[] = plan.members.map((pm) => {
 			const m = this.members.get(pm.id);
 			const base = {
@@ -244,7 +257,7 @@ export class SwarmController implements SwarmSource {
 
 	/** Create worktrees, spawn every member, post the briefs. A partial failure tears everything down. */
 	async start(): Promise<void> {
-		const { plan } = this.opts;
+		const plan = this.plan;
 		const root = await repoRoot(this.opts.cwd);
 		const needsGit = plan.members.some((m) => m.workspace.kind === "worktree");
 		if (needsGit && !root)
@@ -260,7 +273,7 @@ export class SwarmController implements SwarmSource {
 				let cwd = this.root;
 				let worktree: Worktree | undefined;
 				if (pm.workspace.kind === "worktree") {
-					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch ?? `swarm/${pm.id}`);
+					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch!);
 					cwd = worktree.path;
 				}
 				const m: Member = {
@@ -323,7 +336,7 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private async spawnChild(m: Member, socket: string): Promise<void> {
-		const { plan } = this.opts;
+		const plan = this.plan;
 		const pi = typeof this.opts.pi === "function" ? this.opts.pi(m.plan) : this.opts.pi;
 		const args = [
 			...pi.args,
@@ -465,7 +478,7 @@ export class SwarmController implements SwarmSource {
 	private budgetAllows(): boolean {
 		const cap = this.opts.policy.budgetUsd;
 		if (!cap) return true;
-		const p = this.opts.plan.model.price;
+		const p = this.plan.model.price;
 		const reserve = Math.max(this.maxTurnCost, (20_000 * p.input + 2_000 * p.output) / 1e6);
 		return this.spent() + reserve * (this.activeTurns() + 1) < cap;
 	}
@@ -784,7 +797,7 @@ export class SwarmController implements SwarmSource {
 		cleaned: { removed: Worktree[]; kept: { worktree: Worktree; reason: string }[] } = { removed: [], kept: [] },
 	): RunResults {
 		const end = this.clock();
-		const model = this.opts.plan.model;
+		const model = this.plan.model;
 		const members: RunResults["members"] = {};
 		for (const m of this.members.values()) {
 			members[m.plan.id] = { ...m.usage, wakes: m.wakes, turns: m.turns, toolErrors: m.toolErrors };
@@ -792,8 +805,8 @@ export class SwarmController implements SwarmSource {
 		members.coordinator = { ...this.coordinatorUsage, wakes: 0, turns: 0, toolErrors: 0 };
 		const results: RunResults = {
 			runId: this.runId,
-			swarm: this.opts.plan.id,
-			goal: this.opts.plan.goal,
+			swarm: this.plan.id,
+			goal: this.plan.goal,
 			model: fullModelId(model),
 			provider: model.provider,
 			...(model.pin ? { pin: model.pin } : {}),

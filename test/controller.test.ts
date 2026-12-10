@@ -288,7 +288,33 @@ describe("SwarmController with real Pi children", () => {
 		const results = await c.stop();
 		expect(results.outcome).toBe("stopped");
 		expect(results.worktrees.removed).toHaveLength(1);
-		expect(execFileSync("git", ["branch", "--list", "swarm/worker-1"], { cwd }).toString()).toContain("swarm/worker-1");
+		const branch = c.plan.members.find((m) => m.id === "worker-1")!.workspace.branch!;
+		expect(branch).toBe(`swarm/${c.runId}/worker-1`);
+		expect(execFileSync("git", ["branch", "--list", branch], { cwd }).toString()).toContain(branch);
+	}, 60_000);
+
+	it("a second run branches from the current main, even after a dirty teardown", async () => {
+		const cwd = repo();
+		const a = controller(cwd, { budgetUsd: 0.000001 });
+		await a.start();
+		writeFileSync(join(a.runDir, "worktrees", "worker-1", "draft.py"), "x = 1\n");
+		expect((await a.stop()).worktrees.kept).toHaveLength(1);
+		// main moves on after run A.
+		writeFileSync(join(cwd, "later.txt"), "later\n");
+		execFileSync("git", ["add", "."], { cwd });
+		execFileSync("git", ["commit", "-qm", "later"], { cwd });
+		const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd }).toString().trim();
+		const b = controller(cwd, { budgetUsd: 0.000001 });
+		await b.start();
+		try {
+			expect(b.runId).not.toBe(a.runId);
+			const wt = join(b.runDir, "worktrees", "worker-1");
+			expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt }).toString().trim()).toBe(head);
+			// Run A's dirty edit is untouched.
+			expect(readFileSync(join(a.runDir, "worktrees", "worker-1", "draft.py"), "utf8")).toBe("x = 1\n");
+		} finally {
+			await b.stop();
+		}
 	}, 60_000);
 
 	it("an invalid executable fails start promptly instead of hanging", async () => {
