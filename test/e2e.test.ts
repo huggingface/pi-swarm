@@ -30,7 +30,9 @@ const script: Script = (r) => {
 		}
 		if (r.lastUser.includes("Board posts for you")) {
 			if (r.step === 0) return { tool: "swarm_finish", args: { summary: "Verified; merge swarm/worker-1." } };
-			return { text: "Finished." };
+			// The delay lands this reply's cost well after results.json is first written, so the exact
+			// totals below hold only if the test waits for the turn to settle.
+			return { text: "Finished.", delayMs: 300 };
 		}
 		return { text: "ok" };
 	}
@@ -83,6 +85,7 @@ describe("end to end in real Pi", () => {
 			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
 		);
 		const selects: string[] = [];
+		let settled = 0;
 		let stderr = "";
 		child.stderr.on("data", (d) => {
 			stderr += d;
@@ -99,6 +102,7 @@ describe("end to end in real Pi", () => {
 				} catch {
 					continue;
 				}
+				if (rec.type === "agent_settled") settled++;
 				if (rec.type === "extension_ui_request" && rec.method === "select") {
 					selects.push(rec.title ?? "");
 					child.stdin.write(
@@ -119,10 +123,12 @@ describe("end to end in real Pi", () => {
 		try {
 			child.stdin.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/swarm Add reader.py with tests" })}\n`);
 			const end = Date.now() + 90_000;
-			while (!results()) {
+			// results.json is written by swarm_finish, before the finishing turn's last reply. Wait for
+			// both coordinator turns (planning, then finishing) to settle so every request has landed.
+			while (!results() || settled < 2) {
 				if (Date.now() > end || child.exitCode !== null)
 					throw new Error(
-						`no results.json; requests ${JSON.stringify(stub.requests.map((r) => [r.member, r.turn, r.step]))}; stderr ${stderr.slice(-1500)}`,
+						`no results.json or turns still running (${settled} settled); requests ${JSON.stringify(stub.requests.map((r) => [r.member, r.turn, r.step]))}; stderr ${stderr.slice(-1500)}`,
 					);
 				await new Promise((r) => setTimeout(r, 200));
 			}
@@ -140,10 +146,6 @@ describe("end to end in real Pi", () => {
 			// The coordinator's planning turn and the turn that called swarm_finish (whose last reply
 			// lands after results.json is first written) are both counted.
 			const PER = 0.000256;
-			const end2 = Date.now() + 10_000;
-			while (Math.abs(results().members.coordinator.costUsd - 4 * PER) > 1e-9 && Date.now() < end2) {
-				await new Promise((res) => setTimeout(res, 100));
-			}
 			const final = results();
 			expect(final.members.coordinator.costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.members["worker-1"].costUsd).toBeCloseTo(3 * PER, 9);
