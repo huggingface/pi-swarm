@@ -49,6 +49,8 @@ export interface ControllerOptions {
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
 	onNotice?: (text: string) => void;
+	/** Every RPC event from a member's Pi, for measurement (the smoke harness counts tool calls). */
+	onMemberEvent?: (member: MemberId, e: RpcEvent) => void;
 }
 
 export interface PiCommand {
@@ -611,6 +613,7 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private onEvent(m: Member, e: RpcEvent): void {
+		this.opts.onMemberEvent?.(m.plan.id, e);
 		switch (e.type) {
 			case "agent_start":
 				m.state = "working";
