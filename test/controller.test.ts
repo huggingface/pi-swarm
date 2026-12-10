@@ -30,8 +30,13 @@ async function until(cond: () => boolean, ms = 30_000, what = "condition"): Prom
 	}
 }
 
+// A test can take over the script for some requests.
+let hook: ((r: Parameters<Script>[0]) => ReturnType<Script> | undefined) | undefined;
+
 // Each member: read the board, post its handoff, then park.
 const script: Script = (r) => {
+	const h = hook?.(r);
+	if (h) return h;
 	if (r.member === "worker-1") {
 		if (r.step === 0) return { tool: "read_board" };
 		if (r.step === 1 && r.turn === 0)
@@ -208,6 +213,43 @@ describe("SwarmController with real Pi children", () => {
 				.every((m) => m.state === "stopped"),
 		).toBe(true);
 	}, 120_000);
+
+	it("a mention that races with parking is handed over instead of parked", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		let raced = false;
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) {
+				// The coordinator posts after worker-1 read the board, just before it parks.
+				c.post({ text: "@worker-1 late note: use little-endian" });
+				raced = true;
+				return { tool: "swarm_wait" };
+			}
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => raced, 30_000, "race");
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === 2), 20_000, "second park");
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 20_000, "park");
+			await sleep(500);
+			const handed = mine().find((r) => r.member === "worker-1" && r.step === 2)!;
+			const toolText = JSON.stringify(handed.messages.at(-1));
+			expect(toolText).toContain("not parked");
+			expect(toolText).toContain("late note");
+			// Handled inside the same turn: no second wake, nothing left unread.
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(1);
+			expect(c.board.unreadFor("worker-1")).toEqual([]);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
 
 	it("removes clean worktrees on stop and keeps the branch", async () => {
 		const cwd = repo();
