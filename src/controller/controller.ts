@@ -122,8 +122,6 @@ export interface RunResults {
 export const READONLY_EXCLUDED = ["edit", "write", "codemode"];
 
 const ZERO: Usage = { input: 0, output: 0, costUsd: 0 };
-/** How long members get to land work after the final round, before a timed run stops. */
-export const FINAL_GRACE_MS = 180_000;
 const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
 
 export const runIdFor = (plan: SwarmPlan, now: number): string => {
@@ -848,7 +846,7 @@ export class SwarmController implements SwarmSource {
 			if (!this.ending) {
 				this.finalRound();
 				this.endingAt = now;
-			} else if (this.idle() || now - (this.endingAt ?? now) >= FINAL_GRACE_MS) {
+			} else if (this.idle() || now - (this.endingAt ?? now) >= this.opts.policy.finalMinutes * 60_000) {
 				void this.stop("Time limit reached");
 			}
 			return;

@@ -13,6 +13,7 @@ describe("policy", () => {
 			maxActiveTurns: 2,
 			board: { wake: ["mention"] },
 			warnMinutes: 10,
+			finalMinutes: 3,
 			keepGoing: false,
 		});
 	});

@@ -3,12 +3,15 @@
 // Format and lookup order: docs/swarm-md.md.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MemberRole } from "./types.ts";
 
 export const BUNDLED_SWARM_MD = join(dirname(fileURLToPath(import.meta.url)), "prompts", "SWARM.md");
-/** Path to a SWARM.md that wins over the project's (the harness uses it to A/B variants). */
+/**
+ * SWARM.md files that win over the project's, separated by the path delimiter and laid over each
+ * other in order (the harness uses it to A/B variants, e.g. prompts plus a tool-description file).
+ */
 export const SWARM_MD_ENV = "PI_SWARM_MD";
 
 export const SECTIONS = [
@@ -23,6 +26,8 @@ export const SECTIONS = [
 	"final",
 	"solo",
 	"solo-keep-going",
+	"solo-time-warning",
+	"solo-final",
 ] as const;
 export type Section = (typeof SECTIONS)[number];
 export const TOOLS = ["post_message", "read_board", "swarm_wait"] as const;
@@ -108,10 +113,12 @@ function checkPlaceholders(body: string, where: string): void {
 	}
 }
 
-/** The SWARM.md that overrides the bundled one: $PI_SWARM_MD, else .pi/SWARM.md, else SWARM.md. */
-export function projectSwarmMd(cwd: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-	if (env[SWARM_MD_ENV]) return env[SWARM_MD_ENV];
-	return [join(cwd, ".pi", "SWARM.md"), join(cwd, "SWARM.md")].find((f) => existsSync(f));
+/** The SWARM.md files laid over the bundled one: $PI_SWARM_MD, else .pi/SWARM.md, else SWARM.md. */
+export function projectSwarmMd(cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
+	const fromEnv = env[SWARM_MD_ENV];
+	if (fromEnv) return fromEnv.split(delimiter).filter(Boolean);
+	const found = [join(cwd, ".pi", "SWARM.md"), join(cwd, "SWARM.md")].find((f) => existsSync(f));
+	return found ? [found] : [];
 }
 
 /**
@@ -119,7 +126,7 @@ export function projectSwarmMd(cwd: string, env: NodeJS.ProcessEnv = process.env
  * keeps the default; a section it leaves empty is switched off.
  */
 export function loadPrompts(cwd: string, env: NodeJS.ProcessEnv = process.env): SwarmPrompts {
-	const files = [BUNDLED_SWARM_MD, projectSwarmMd(cwd, env)].filter((f): f is string => !!f);
+	const files = [BUNDLED_SWARM_MD, ...projectSwarmMd(cwd, env)];
 	const out: SwarmPrompts = { sections: {}, tools: {}, sources: [], hash: "" };
 	const hash = createHash("sha256");
 	for (const file of files) {

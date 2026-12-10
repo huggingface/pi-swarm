@@ -26,6 +26,8 @@ export interface SwarmPolicy {
 	/** Wall-clock budget for a run. The time-warning section goes out `warnMinutes` before it ends. */
 	timeLimitMinutes?: number;
 	warnMinutes: number;
+	/** After the final round, how long members get to land work before a timed run stops. */
+	finalMinutes: number;
 	/** When every member is parked and time is left, wake the coordinator with the keep-going section. */
 	keepGoing: boolean;
 }
@@ -53,6 +55,7 @@ export const DEFAULT_POLICY: Readonly<SwarmPolicy> = Object.freeze({
 	maxActiveTurns: 2,
 	board: Object.freeze({ wake: ["mention"] }) as BoardRules,
 	warnMinutes: 10,
+	finalMinutes: 3,
 	keepGoing: false,
 });
 
@@ -102,7 +105,7 @@ export function applyPolicy(base: SwarmPolicy, raw: unknown, source: string, war
 			else warn(`${source}: maxActiveTurns must be an integer ≥ 1`);
 		} else if (key === "board") {
 			out.board = boardRules(out.board, v, source, warn);
-		} else if (key === "timeLimitMinutes" || key === "warnMinutes") {
+		} else if (key === "timeLimitMinutes" || key === "warnMinutes" || key === "finalMinutes") {
 			if (typeof v === "number" && v > 0) out[key] = v;
 			else warn(`${source}: ${k} must be a positive number`);
 		} else if (key === "keepGoing") {

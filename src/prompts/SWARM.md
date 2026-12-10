@@ -75,6 +75,14 @@ Your workspace is {{workspace}} Commit your work as you go; what is committed or
 
 There is still time left, so do not stop yet. Find more cases where your work differs from the reference, fix them, and commit.
 
+## solo-time-warning
+
+About {{minutes}} minutes remain. Wrap up now: make sure your work builds, its tests pass and it is committed, even if features are missing.
+
+## solo-final
+
+The time is up. Commit what you have, then stop.
+
 ## tool: post_message
 
 Post a message to the swarm board. Every member can read it; the members you @mention (in the text or in `to`) are woken to act on it.
