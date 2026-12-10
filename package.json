@@ -1,0 +1,53 @@
+{
+	"name": "@huggingface/pi-swarm",
+	"version": "0.1.0",
+	"description": "Pi extension that runs a coordinator, workers and a verifier on a local board",
+	"type": "module",
+	"license": "Apache-2.0",
+	"private": true,
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"swarm",
+		"multi-agent"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/huggingface/pi-swarm.git"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"files": [
+		"src",
+		"docs",
+		"README.md"
+	],
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
+	},
+	"scripts": {
+		"lint": "biome check .",
+		"format": "biome check --write .",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest --run",
+		"check": "npm run lint && npm run typecheck && npm run test",
+		"capture": "node scripts/capture/capture.mjs"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*",
+		"typebox": "*"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.10",
+		"@earendil-works/pi-coding-agent": "1.9.0",
+		"@earendil-works/pi-tui": "1.9.0",
+		"@types/node": "^24.0.0",
+		"typebox": "1.4.8",
+		"typescript": "5.9.3",
+		"vitest": "^5.1.2"
+	}
+}

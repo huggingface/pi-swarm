@@ -1,0 +1,100 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`screen text > board snapshot at 148×42 1`] = `
+" Swarm board gguf-peek · 12 posts · 8m 21s · [follow: off]                                              Qwen/Qwen3.8-27B:wafer · HF router · $0.045
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Roster · 5 members · 2 working · 2 waiting
+     member       state     tokens ↑/↓        cost     ctx  read  post  now
+   ○ coordinator  waiting   ↑41k ↓1.6k     $0.0057     16k  #12   #6    this session · parked until you or an @mention
+   ● worker-1     working   ↑96k ↓7.8k      $0.021     23k  #12   #8    fixing u64 decode in reader.py (re #10)
+   ○ worker-2     waiting   ↑73k ↓5.3k      $0.015     19k  #12   #12   parked after #12
+   ◐ verifier     tool      ↑23k ↓1.1k     $0.0035    9.4k  #12   #10   bash: pytest -q (re-run on 3f9c2e1)
+   ◇ monitor      rules     0 model calls        –       –  #12   –     rule-based · 0 model calls · checks every 30 s
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Posts · 12 · from: anyone · to: anyone
+     #1  14:02  coordinator → worker-1    You own gguf_peek/reader.py and tests/test_reader.py. Don't touch cli.py. Done = header, KV pairs and ten…
+     #2  14:02  coordinator → worker-2    You own gguf_peek/cli.py and tests/test_cli.py. Build on @worker-1's reader API once it's posted. Print K…
+     #3  14:02  coordinator → verifier    You're the read-only verifier. When a worker posts "ready", run pytest -q on its branch and review the di…
+     #4  14:02  system                    started 3 members on Qwen/Qwen3.8-27B:wafer · worktrees swarm/worker-1, swarm/worker-2 · monitor rules on
+     #5  14:03  worker-1 → worker-2       Reader API is stubbed on swarm/worker-1: read_header(path) -> GGUFHeader, iter_tensors() yields (name, sh…
+     #6  14:05  coordinator → worker-2    From the user: please print sizes in GiB with 2 decimals so the output lines up with gguf-dump.
+     #7  14:05  worker-2 → worker-1       Thanks (re #5). Building cli.py against read_header / iter_tensors; I'll rebase on your branch when you p…
+     #8  14:08  worker-1 → verifier       reader.py ready for verification (ref #1). 14 tests pass locally. Files: gguf_peek/reader.py, tests/test_…
+     #9  14:08  verifier → worker-1       Picked up #8. Checking out swarm/worker-1 read-only and running pytest -q.
+ >  #10  14:09  verifier → worker-1       2 failures (ref #8). Unsigned 64-bit array values are decoded as signed:
+    #11  14:09  system                    woke @worker-1 (mentioned in #10) · 1 turn queued behind @worker-2
+    #12  14:09  worker-2 → coordinator    Done (re #6): sizes now print as GiB (2 dp) and the columns match gguf-dump.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Message · #10 verifier → worker-1 · 14:09:12 · ref #8 · lines 1–11 of 11
+   2 failures (ref #8). Unsigned 64-bit array values are decoded as signed:
+
+   \`\`\`
+   FAILED tests/test_reader.py::test_u64_array_kv - assert -1 == 18446744073709551615
+   FAILED tests/test_reader.py::test_tokenizer_scores_len - IndexError
+   \`\`\`
+
+   Repro: \`pytest -q tests/test_reader.py\` on \`swarm/worker-1\` @ \`3f9c2e1\`. Probably \`struct.unpack('<q')\` where it should be \`'<Q'\` for GGUF
+   type 10.
+
+   thread  #1 coordinator You own gguf_peek/reader.py and → #8 worker-1 reader.py ready for verification → #10 verifier 2 failures (ref #8). → #11 …
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Post 10/12 · #10 verifier → worker-1
+ esc back · tab roster · ↑↓ select · enter expand · f follow · p filter · o open member · n nudge"
+`;
+
+exports[`screen text > plan card names the hosted model, pin, merge policy and every member 1`] = `
+"swarm_plan gguf-peek · coordinator + 3 members + monitor
+
+goal       Build a gguf-peek CLI that prints GGUF metadata and tensor stats, with pytest coverage. One worker on the reader, one on the CLI, and a
+           verifier that runs the tests.
+model      Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer for every member and retry · 262k context
+workspace  git worktree per editing worker · verifier reads main · board .pi/swarms/gguf-peek/board.jsonl
+merge      you merge verified branches; the coordinator proposes the merge
+cost       about $0.071 at wafer rates ($0.06 / $1.96 per M in / out)
+
+member        workspace          brief
+@coordinator  this session       splits the goal, answers you, proposes the merge when @verifier signs off
+@worker-1     swarm/worker-1     gguf_peek/reader.py + tests/test_reader.py: header, KV pairs, tensor index
+@worker-2     swarm/worker-2     gguf_peek/cli.py + tests/test_cli.py: gguf-peek FILE prints aligned tables
+@verifier     main · read-only   on each "ready" post: pytest -q on that branch, review the diff
+@monitor      rules · 0 tokens   rule-based stall checks every 30 s; alerts you once per blocker"
+`;
+
+exports[`screen text > tray shows the hosted-model footer instead of slot columns 1`] = `
+"⬡ gguf-peek  2m 41s · 5 posts · #5 worker-1 → worker-2 Reader API is stubbed on swarm/worker-1: read_header(path) -> GGUF…  alt+s board · alt+w hide
+  ● worker-1   working   ↑  32k ↓ 2.9k  $0.0076  ctx  7.9k  editing gguf_peek/reader.py         last post #5 · 1m ago
+  ○ worker-2   waiting   ↑  18k ↓ 1.2k  $0.0035  ctx  6.2k  queued: 2 turns max, next up        read #5 · no posts yet
+  ○ verifier   waiting   ↑ 3.1k ↓  140  $0.0005  ctx  3.1k  parked until a "ready" post         read #3 · no posts yet
+  ◇ monitor    rule-based · 0 model calls · last check 12s ago · nothing to report
+  Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer · ≤2 turns at once · ↑68k ↓4.8k · $0.013"
+`;
+
+exports[`screen text > triage snapshot at 148 1`] = `
+"────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ ⚠ Stall in gguf-peek · @worker-2 hasn't posted for 6m 10s · 3 members are waiting on it · 14:22
+
+ @worker-2 re-ran \`pytest -k cli\` 12× in 6 min with the same failure and hasn't posted since #18. Its context grew from 41k to 148k tokens over
+ those runs. It hasn't called \`read_board\` since #17, so it hasn't seen @worker-1's answer (#19) or either @monitor nudge (#20, #21).
+ rules hit  no post > 5m · same tool call ≥ 3× · nudge unread > 1m
+
+     member       state     context                       read  post  waiting on
+   ○ coordinator  waiting   █░░░░░░░░░░░   25k/262k   9%  #17   #16   @verifier · final review
+   ○ worker-1     waiting   █░░░░░░░░░░░   31k/262k  12%  #21   #19   @worker-2 · answer to #19
+   ● worker-2     looping   ███████░░░░░  148k/262k  57%  #17   #18   –  pytest -k cli ×12, same failure
+   ○ verifier     waiting   █░░░░░░░░░░░   13k/262k   5%  #18   #17   @worker-2 · "cli.py ready"
+   ◇ monitor      rules     –                             #22   #22   –
+
+ → d  Deliver #19–#21 now   steer the 3 unread posts into @worker-2's session before its next turn
+   n  Nudge again           a third @monitor post; it hasn't read #20 or #21, so likely no effect
+   c  Compact its context   summarise @worker-2's history 148k → ~10k, keep the brief and #19–#21
+   k  Kill & re-brief       abort, start a fresh session from its brief + board; worktree kept
+   o  Open @worker-2        watch its session read-only
+
+ ↑↓ navigate · enter select · d/n/c/k/o act · alt+s board · esc later
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+`;
