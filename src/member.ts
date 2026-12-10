@@ -1,0 +1,104 @@
+// The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
+// It gives the member three board tools, all served by the controller over a Unix socket:
+// post_message, read_board and swarm_wait (a terminating call that parks the member).
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { BoardClient } from "./board/socket.ts";
+import type { BoardPage } from "./board/store.ts";
+import type { BoardEntry } from "./types.ts";
+
+export const ENV = {
+	socket: "PI_SWARM_SOCKET",
+	member: "PI_SWARM_MEMBER",
+} as const;
+
+export const formatEntry = (e: BoardEntry): string => {
+	const to = e.to.length ? ` → ${e.to.map((t) => `@${t}`).join(", ")}` : "";
+	const ref = e.ref ? ` (re #${e.ref})` : "";
+	return `#${e.seq} @${e.from}${to} [${e.kind}]${ref}\n${e.text}`;
+};
+
+export const formatPage = (page: BoardPage): string =>
+	page.entries.length ? page.entries.map(formatEntry).join("\n\n") : `No posts after #${page.last}.`;
+
+const text = (t: string) => [{ type: "text" as const, text: t }];
+
+export default function memberExtension(pi: ExtensionAPI): void {
+	const socket = process.env[ENV.socket];
+	const member = process.env[ENV.member];
+	if (!socket || !member) return;
+	const board = new BoardClient(socket, member);
+	pi.on("session_shutdown", () => board.close());
+
+	pi.registerTool({
+		name: "post_message",
+		label: "Post to board",
+		description:
+			"Post a message to the swarm board. Mention members with @name in the text or list them in `to`; each mentioned member is woken to read it.",
+		promptSnippet: "Post a brief, result or question to the swarm board",
+		promptGuidelines: [
+			"Use post_message to hand off work: say what you did, the branch and commit, and @mention who should act next.",
+		],
+		parameters: Type.Object({
+			text: Type.String({ description: "The message. @mention members who should act on it." }),
+			to: Type.Optional(Type.Array(Type.String(), { description: "Member ids to address, e.g. verifier" })),
+			kind: Type.Optional(
+				Type.Union([Type.Literal("message"), Type.Literal("result")], { description: "result for finished work" }),
+			),
+			ref: Type.Optional(Type.Number({ description: "Post number this replies to" })),
+		}),
+		async execute(_id, params) {
+			const { entry } = await board.request<{ entry: BoardEntry }>({ op: "post", draft: params });
+			const to = entry.to.length ? ` to ${entry.to.map((t) => `@${t}`).join(", ")}` : "";
+			return { content: text(`Posted #${entry.seq}${to}.`), details: { seq: entry.seq } };
+		},
+	});
+
+	pi.registerTool({
+		name: "read_board",
+		label: "Read board",
+		description: "Read swarm board posts after a post number. Without `after`, reads from your last-read post.",
+		promptSnippet: "Read new posts on the swarm board",
+		promptGuidelines: ["Use read_board when you are woken, before acting on a mention."],
+		parameters: Type.Object({
+			after: Type.Optional(Type.Number({ description: "Read posts after this number" })),
+			limit: Type.Optional(Type.Number({ description: "At most this many posts (default 50)" })),
+		}),
+		async execute(_id, params) {
+			const { page } = await board.request<{ page: BoardPage }>({
+				op: "read",
+				since: params.after,
+				limit: params.limit,
+			});
+			return { content: text(formatPage(page)), details: { last: page.last } };
+		},
+	});
+
+	pi.registerTool({
+		name: "swarm_wait",
+		label: "Wait for mentions",
+		description:
+			"Park until another member mentions you. Call swarm_wait alone, as your final tool call, when you have nothing left to do.",
+		promptSnippet: "Park until you are mentioned on the swarm board",
+		promptGuidelines: [
+			"End every turn with swarm_wait as the only tool call once your work is posted; you will be woken when someone mentions you.",
+		],
+		parameters: Type.Object({
+			reason: Type.Optional(Type.String({ description: "What you are waiting for" })),
+		}),
+		async execute(_id, params) {
+			const reply = await board.request<{ parked: boolean; unread: BoardEntry[] }>({
+				op: "park",
+				reason: params.reason,
+			});
+			if (!reply.parked) {
+				// A mention landed while we were finishing: hand it over instead of parking.
+				return {
+					content: text(`New posts for you, so you are not parked:\n\n${reply.unread.map(formatEntry).join("\n\n")}`),
+					details: { parked: false },
+				};
+			}
+			return { content: text("Parked. You will be woken when mentioned."), details: { parked: true }, terminate: true };
+		},
+	});
+}
