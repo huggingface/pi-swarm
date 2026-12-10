@@ -60,6 +60,8 @@ export interface BoardEntry {
 	text: string;
 	/** Post this one answers or refers to. */
 	ref?: number;
+	/** Members the post wakes, when the board's wake rules reach beyond `to` (threads, channel). */
+	wake?: MemberId[];
 }
 
 /** The single model binding every member shares. */

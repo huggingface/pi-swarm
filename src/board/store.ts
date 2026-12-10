@@ -2,6 +2,7 @@
 // plan.json, members.json and results.json beside it. Members reach it through the socket server.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { BoardRules } from "../policy.ts";
 import type { BoardEntry, MemberId, PostKind } from "../types.ts";
 import { parseMentions } from "./mentions.ts";
 
@@ -41,6 +42,7 @@ export class LocalBoard implements BoardBackend {
 		readonly dir: string,
 		readonly roster: MemberId[],
 		private clock: () => number = Date.now,
+		readonly rules: BoardRules = { wake: ["mention"] },
 	) {
 		mkdirSync(dir, { recursive: true });
 		this.file = join(dir, "board.jsonl");
@@ -62,6 +64,45 @@ export class LocalBoard implements BoardBackend {
 		return [...new Set(ids)].filter((id) => id !== entry.from && this.roster.includes(id));
 	}
 
+	/** Members a post wakes: its recipients, plus its thread or every member under the wake rules. */
+	wakeesFor(entry: Pick<BoardEntry, "from" | "to" | "ref">): MemberId[] {
+		const ids = new Set(entry.to);
+		if (this.rules.wake.includes("channel")) for (const id of this.roster) ids.add(id);
+		if (this.rules.wake.includes("thread") && entry.ref) {
+			const root = this.entries.find((e) => e.seq === entry.ref);
+			const thread = this.entries.filter(
+				(e) => e.seq === entry.ref || e.ref === entry.ref || (root?.ref && e.seq === root.ref),
+			);
+			for (const e of thread) if (this.roster.includes(e.from)) ids.add(e.from);
+		}
+		ids.delete(entry.from);
+		return [...ids].filter((id) => this.roster.includes(id) && (id !== "monitor" || entry.to.includes(id)));
+	}
+
+	/**
+	 * The board rules for a member's own post, as an error the member can act on. The controller's
+	 * posts (briefs, alerts) are not checked.
+	 */
+	checkRules(author: MemberId, text: string): void {
+		const { maxLen, minPostGapS, maxPosts } = this.rules;
+		const len = text.trim().length;
+		if (maxLen && len > maxLen)
+			throw new Error(
+				`Post not sent: it is ${len} characters and the board allows ${maxLen}. Shorten it and post again.`,
+			);
+		const mine = this.entries.filter((e) => e.from === author && e.kind !== "brief");
+		if (maxPosts && mine.length >= maxPosts)
+			throw new Error(
+				`Post not sent: you have used all ${maxPosts} of your posts in this run. Keep working without posting.`,
+			);
+		const last = mine.at(-1);
+		if (minPostGapS && last) {
+			const wait = Math.ceil(minPostGapS - (this.clock() - last.ts) / 1000);
+			if (wait > 0)
+				throw new Error(`Post not sent: wait ${wait}s; the board allows one post every ${minPostGapS}s per member.`);
+		}
+	}
+
 	postSync(author: BoardEntry["from"], draft: BoardDraft): BoardEntry {
 		const text = draft.text.trim();
 		if (!text) throw new Error("post_message needs some text");
@@ -78,6 +119,8 @@ export class LocalBoard implements BoardBackend {
 			...(draft.ref ? { ref: draft.ref } : {}),
 		};
 		entry.to = this.recipients(entry);
+		const wake = this.wakeesFor(entry);
+		if (wake.length !== entry.to.length) entry.wake = wake;
 		appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
 		this.entries.push(entry);
 		// Posting does not advance the author's read cursor: a mention that arrived after its last
@@ -108,7 +151,7 @@ export class LocalBoard implements BoardBackend {
 	/** Posts addressed to `member` after its read cursor. */
 	unreadFor(member: MemberId): number[] {
 		const cursor = this.cursors.get(member) ?? 0;
-		return this.entries.filter((e) => e.seq > cursor && e.to.includes(member)).map((e) => e.seq);
+		return this.entries.filter((e) => e.seq > cursor && (e.wake ?? e.to).includes(member)).map((e) => e.seq);
 	}
 
 	async status(): Promise<BoardStatus> {
