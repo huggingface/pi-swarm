@@ -10,7 +10,7 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
-Requires Node.js 22.19 or later and Pi 1.9.0 (`npm i -g @earendil-works/pi-coding-agent`).
+Requires Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.9 (install: `npm i -g @earendil-works/pi-coding-agent`).
 
 ```bash
 git clone https://github.com/huggingface/pi-swarm.git
@@ -70,7 +70,7 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 
 Members' prompts, wake messages, the run's keep-going, time-warning and final messages, and the board tools' descriptions come from templated SWARM.md sections. The extension bundles a default; a project overrides any section with `SWARM.md` or `.pi/SWARM.md`. Format and placeholders: [docs/swarm-md.md](docs/swarm-md.md).
 
-To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md).
+To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md). It includes a [32 GB Mac setup](docs/llama-cpp.md#local-llamacpp-on-a-32-gb-mac) with a repeatable smoke test.
 
 ## How a run works
 
