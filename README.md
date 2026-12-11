@@ -10,6 +10,8 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
+> **No API key?** [Run a swarm on your Mac with llama.cpp](docs/quickstart-llama-cpp-mac.md): every step from a clean 32 GB Apple-silicon Mac to a finished smoke run, on a local Nanbeige4.3-3B.
+
 Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`). Behind an npm mirror that refuses recently published versions (`E451 … too new`), install with a cutoff date instead: `npm i -g --before=2026-12-06 @earendil-works/pi-coding-agent@1.8.0`.
 
 ```bash
@@ -70,7 +72,7 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 
 Members' prompts, wake messages, the run's keep-going, time-warning and final messages, and the board tools' descriptions come from templated SWARM.md sections. The extension bundles a default; a project overrides any section with `SWARM.md` or `.pi/SWARM.md`. Format and placeholders: [docs/swarm-md.md](docs/swarm-md.md).
 
-To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md). It includes a [32 GB Mac setup](docs/llama-cpp.md#local-llamacpp-on-a-32-gb-mac) with a repeatable smoke test.
+To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md). It includes a [32 GB Mac setup](docs/llama-cpp.md#local-llamacpp-on-a-32-gb-mac) with a repeatable smoke test, and [a step-by-step quickstart](docs/quickstart-llama-cpp-mac.md) for it.
 
 ## How a run works
 
