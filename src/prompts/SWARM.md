@@ -47,7 +47,7 @@ Claim before you build, land small commits on `{{branch}}` often, and @mention @
 
 Your brief: {{brief}}
 
-You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases against the reference, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} naming the commit you checked.
+You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases against the reference, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 
@@ -110,7 +110,7 @@ Claim before you build, save small working steps in your folder often, and @ment
 
 Your brief: {{brief}}
 
-You never change the workers' files. When a worker hands you work, read it in their folder, run the team's tests and your own cases against the reference (keep your test scripts in your own folder), then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} naming the files you checked.
+You never change the workers' files. When a worker hands you work, read it in their folder, run the team's tests and your own cases against the reference (keep your test scripts in your own folder), then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the files you checked. Only a sign-off after the workers' last changes lets the run finish.
 
 ## wake (no git)
 

@@ -1,7 +1,8 @@
 // Subfolder mode, for a folder that is not a git repository with a commit: each member works in a
 // folder of its own, and at the end of the run the folders are copied into the project.
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 /** Whether a member's folder holds any file (empty subfolders do not count). */
 export function hasFiles(dir: string): boolean {
@@ -11,34 +12,87 @@ export function hasFiles(dir: string): boolean {
 	);
 }
 
+/** One hash of every file's path and content under these folders: it changes with any edit. */
+export function folderState(dirs: string[]): string {
+	const hash = createHash("sha256");
+	const walk = (dir: string, rel: string) => {
+		if (!existsSync(dir)) return;
+		for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+			const path = join(dir, e.name);
+			if (e.isDirectory()) walk(path, `${rel}/${e.name}`);
+			else if (e.isFile()) hash.update(`${rel}/${e.name}\0`).update(readFileSync(path)).update("\0");
+		}
+	};
+	for (const d of dirs) {
+		hash.update(`${d}\0`);
+		walk(d, "");
+	}
+	return hash.digest("hex");
+}
+
 export interface Collected {
 	/** Files copied, relative to the output folder. */
 	copied: string[];
-	/** Files left alone because the output folder already had a file of that name. */
+	/**
+	 * Files left alone: the output folder already had a file of that name, or a file or symbolic link
+	 * where one of its folders goes.
+	 */
 	skipped: string[];
 }
 
+const filesUnder = (dir: string, rel: string): string[] =>
+	readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+		e.isDirectory() ? filesUnder(join(dir, e.name), join(rel, e.name)) : e.isFile() ? [join(rel, e.name)] : [],
+	);
+
 /**
- * Copy every file under `from` into `to`, keeping the layout. A file that already exists in `to`
- * is never overwritten: it is skipped and reported. Symbolic links are not followed.
+ * Copy every file under `from` into `to`, keeping the layout. Nothing already in `to` is
+ * overwritten or followed: an existing file is skipped, and a subfolder whose place holds a file
+ * or a symbolic link is skipped whole. Each skipped file is reported. Symbolic links in `from` are
+ * not copied. `to` must not lie under a symbolic link below `root` (the project folder); when it
+ * does, nothing is copied.
  */
-export function collectFolder(from: string, to: string, base = to, out: Collected = { copied: [], skipped: [] }) {
+export function collectFolder(from: string, to: string, root: string): Collected {
+	const out: Collected = { copied: [], skipped: [] };
 	if (!existsSync(from)) return out;
-	for (const e of readdirSync(from, { withFileTypes: true })) {
-		const src = join(from, e.name);
-		const dst = join(to, e.name);
-		if (e.isDirectory()) {
-			collectFolder(src, dst, base, out);
-		} else if (e.isFile()) {
-			mkdirSync(to, { recursive: true });
-			try {
-				copyFileSync(src, dst, constants.COPYFILE_EXCL);
-				out.copied.push(relative(base, dst));
-			} catch (err) {
-				if ((err as NodeJS.ErrnoException).code !== "EEXIST" && !lstatSync(dst, { throwIfNoEntry: false })) throw err;
-				out.skipped.push(relative(base, dst));
-			}
+	const rel = relative(root, to);
+	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`${to} is not inside ${root}`);
+	// No symbolic link (or file) may stand where the output folder or one of its parents goes.
+	let at = root;
+	for (const part of rel.split(sep)) {
+		at = join(at, part);
+		const st = lstatSync(at, { throwIfNoEntry: false });
+		if (st && !st.isDirectory()) {
+			out.skipped.push(...filesUnder(from, ""));
+			return out;
 		}
 	}
+	const copy = (src: string, dst: string, relPath: string) => {
+		const st = lstatSync(dst, { throwIfNoEntry: false });
+		if (st && !st.isDirectory()) {
+			out.skipped.push(...filesUnder(src, relPath));
+			return;
+		}
+		for (const e of readdirSync(src, { withFileTypes: true })) {
+			const s = join(src, e.name);
+			const d = join(dst, e.name);
+			const r = join(relPath, e.name);
+			if (e.isDirectory()) copy(s, d, r);
+			else if (e.isFile()) {
+				if (lstatSync(d, { throwIfNoEntry: false })) {
+					out.skipped.push(r);
+					continue;
+				}
+				mkdirSync(dst, { recursive: true });
+				try {
+					copyFileSync(s, d, constants.COPYFILE_EXCL);
+					out.copied.push(r);
+				} catch {
+					out.skipped.push(r);
+				}
+			}
+		}
+	};
+	copy(from, to, "");
 	return out;
 }

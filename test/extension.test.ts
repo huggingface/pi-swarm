@@ -487,39 +487,6 @@ describe("loads in real Pi", () => {
 });
 
 describe("finishing and planning", () => {
-	const mention = (seq: number, text: string): BoardEntry => ({
-		seq,
-		ts: 0,
-		from: "verifier",
-		to: ["coordinator"],
-		kind: "message",
-		text,
-	});
-	const posts = (f: ReturnType<typeof fakePi>) =>
-		f.messages.filter((m) => String(m.content).startsWith("Board posts for you"));
-
-	it("posts that arrive during the turn that finishes the swarm are dropped, not delivered after it", async () => {
-		const f = fakePi();
-		await f.swarmPlan();
-		f.handlers.get("agent_start")?.({}, f.ctx);
-		f.seen.opts!.onCoordinatorMention!([mention(9, "@coordinator signed off")], { triggerTurn: false });
-		await f.tool("swarm_finish", { summary: "merged" });
-		f.handlers.get("agent_settled")?.({}, f.ctx);
-		expect(posts(f)).toEqual([]);
-	});
-
-	it("posts that arrive mid-turn while the swarm runs are delivered when the turn settles", async () => {
-		const f = fakePi();
-		await f.swarmPlan();
-		f.handlers.get("agent_start")?.({}, f.ctx);
-		f.seen.opts!.onCoordinatorMention!([mention(9, "@coordinator first")], { triggerTurn: false });
-		f.seen.opts!.onCoordinatorMention!([mention(10, "@coordinator second")], { triggerTurn: false });
-		expect(posts(f)).toEqual([]);
-		f.handlers.get("agent_settled")?.({}, f.ctx);
-		expect(posts(f)).toHaveLength(1);
-		expect(posts(f)[0]?.content).toMatch(/first[\s\S]*second/);
-	});
-
 	it("a refusal that cannot change within the turn ends it", async () => {
 		const f = fakePi();
 		await f.swarmPlan();

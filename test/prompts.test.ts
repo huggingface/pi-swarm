@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -226,15 +226,33 @@ describe("repo-relative paths", () => {
 		expect(loadPrompts(dir(), {}).sections["role: coordinator"]).toMatch(/relative to the repository root/);
 	});
 
-	it("a member writes only inside its workspace and the temp directory", () => {
-		expect(outsideWorkspace("src/a.py", "/wt/worker-1", "/tmp")).toBeUndefined();
-		expect(outsideWorkspace("/wt/worker-1/src/a.py", "/wt/worker-1", "/tmp")).toBeUndefined();
-		expect(outsideWorkspace("/tmp/scratch.txt", "/wt/worker-1", "/tmp")).toBeUndefined();
-		expect(outsideWorkspace("/repo/hello.txt", "/wt/worker-1", "/tmp")).toMatch(
-			/outside your workspace \(\/wt\/worker-1\)/,
-		);
-		expect(outsideWorkspace("../../repo/x", "/wt/worker-1", "/tmp")).toMatch(/outside your workspace/);
-		expect(outsideWorkspace("/wt/worker-10/a", "/wt/worker-1", "/tmp")).toMatch(/outside your workspace/);
+	it("a member writes only inside its workspace and its scratch folder, by Pi's path rules and real paths", () => {
+		const base = realpathSync(mkdtempSync(join(tmpdir(), "swarm-guard-")));
+		const ws = join(base, "wt");
+		const scratch = join(base, "scratch");
+		const checkout = join(base, "checkout");
+		for (const d of [ws, scratch, checkout]) mkdirSync(d);
+		expect(outsideWorkspace("src/a.py", ws, scratch)).toBeUndefined();
+		expect(outsideWorkspace(join(ws, "src", "a.py"), ws, scratch)).toBeUndefined();
+		expect(outsideWorkspace(join(scratch, "t.txt"), ws, scratch)).toBeUndefined();
+		expect(outsideWorkspace(join(checkout, "hello.txt"), ws, scratch)).toMatch(/outside your workspace/);
+		expect(outsideWorkspace("../checkout/x", ws, scratch)).toMatch(/outside your workspace/);
+		expect(outsideWorkspace(`${ws}0/a`, ws, scratch)).toMatch(/outside your workspace/);
+		// The temp directory at large is not the member's: only its own scratch folder is.
+		expect(outsideWorkspace(join(tmpdir(), "other.txt"), ws, scratch)).toMatch(/outside your workspace/);
+		// Pi's tools drop a leading @, expand ~ and read file:// URLs.
+		expect(outsideWorkspace(`@${join(checkout, "x")}`, ws, scratch)).toMatch(/outside your workspace/);
+		expect(outsideWorkspace("@src/a.py", ws, scratch)).toBeUndefined();
+		expect(outsideWorkspace(`file://${join(checkout, "x")}`, ws, scratch)).toMatch(/outside your workspace/);
+		expect(outsideWorkspace("~/x", ws, scratch)).toMatch(/outside your workspace/);
+		// A symbolic link inside the workspace cannot point a write elsewhere.
+		symlinkSync(checkout, join(ws, "link"));
+		expect(outsideWorkspace("link/hello.txt", ws, scratch)).toMatch(/outside your workspace/);
+		symlinkSync(join(checkout, "missing", "f"), join(ws, "dangling"));
+		expect(outsideWorkspace("dangling", ws, scratch)).toMatch(/broken symbolic link/);
+		// A workspace reached through a link is still the workspace.
+		symlinkSync(ws, join(base, "ws-link"));
+		expect(outsideWorkspace("a.py", join(base, "ws-link"), scratch)).toBeUndefined();
 	});
 });
 

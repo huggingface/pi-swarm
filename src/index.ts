@@ -213,9 +213,6 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
 		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
 		let usageTarget: LiveSwarm | undefined;
-		// Board posts for the coordinator that arrived during one of its turns, delivered when the turn
-		// settles, and only if the run is still going: a finished run's posts are dropped.
-		let heldPosts: BoardEntry[] = [];
 		// A planning turn started by /swarm <goal>: whether the model called swarm_plan, and whether it
 		// has been reminded once.
 		let planning: { goal: string; called: boolean; nudged: boolean } | undefined;
@@ -317,9 +314,6 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 		pi.on("agent_settled", (event, ctx) => {
 			coordinatorActive = false;
-			const posts = heldPosts;
-			heldPosts = [];
-			if (posts.length && running()) sendPosts(posts, true);
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
@@ -434,12 +428,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
 			);
 		};
-		// Posts that arrive mid-turn wait for the turn to settle (see agent_settled), rather than being
-		// queued in Pi, which would deliver them even after swarm_finish ended the run in that turn.
-		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
-			if (coordinatorActive) heldPosts.push(...entries);
-			else sendPosts(entries, opts.triggerTurn);
-		};
+		// The controller hands posts over only between coordinator turns, once a turn is admitted.
+		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => sendPosts(entries, opts.triggerTurn);
 		const onAlert = (stall: StallReport, entry: BoardEntry) => {
 			pi.sendMessage({
 				customType: "swarm",
