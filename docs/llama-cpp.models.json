@@ -20,12 +20,7 @@
 					"input": ["text"],
 					"contextWindow": 65536,
 					"maxTokens": 16384,
-					"cost": {
-						"input": 0,
-						"output": 0,
-						"cacheRead": 0,
-						"cacheWrite": 0
-					}
+					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
 				},
 				{
 					"id": "qwen3.5-9b",
@@ -34,12 +29,7 @@
 					"input": ["text"],
 					"contextWindow": 65536,
 					"maxTokens": 16384,
-					"cost": {
-						"input": 0,
-						"output": 0,
-						"cacheRead": 0,
-						"cacheWrite": 0
-					}
+					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
 				},
 				{
 					"id": "lfm2.5-24b-a2b",
@@ -48,12 +38,7 @@
 					"input": ["text"],
 					"contextWindow": 65536,
 					"maxTokens": 16384,
-					"cost": {
-						"input": 0,
-						"output": 0,
-						"cacheRead": 0,
-						"cacheWrite": 0
-					}
+					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
 				}
 			]
 		}
