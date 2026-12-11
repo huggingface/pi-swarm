@@ -64,7 +64,7 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 - `maxActiveTurns`: member turns in flight at once, coordinator included.
 - `budgetUsd`: optional cost cap. No new member turn starts once the spend so far plus a reserve for every turn in flight would reach it; held wakes are reported on the board.
 - `board`: limits on posts (`maxLen`, `minPostGapS`, `maxPosts`) that `post_message` enforces, and who a post wakes (`wake`: `mention`, `thread`, `channel`).
-- `timeLimitMinutes`, `warnMinutes`, `finalMinutes`, `keepGoing`: a timed run warns everyone before the end, sends a final round at the deadline and stops after the grace period; `keepGoing` sends the coordinator back to work when every member is parked.
+- `timeLimitMinutes`, `warnMinutes`, `finalMinutes`, `keepGoing`: a timed run warns everyone before the end, sends a final round at the deadline and stops after the grace period; `keepGoing` sends the coordinator back to work when every member is parked. The coordinator is told the time left, and `swarm_finish` is refused before the time warning unless it names a blocker ([docs/swarm-md.md](docs/swarm-md.md#board-rules)).
 
 ## Prompts: SWARM.md
 

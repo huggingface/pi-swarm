@@ -68,7 +68,12 @@ export interface LiveSwarm extends SwarmSource {
 	snapshot(): SwarmSnapshot;
 	start(): Promise<void>;
 	stop(): Promise<{ totals: Usage; outcome: string }>;
-	finish(summary: string): Promise<{ totals: Usage; outcome: string }>;
+	/** Ends the run, or refuses (a timed run before its time warning, with no blocker given). */
+	finish(summary: string, blocker?: string): Promise<{ totals: Usage; outcome: string } | { refused: string }>;
+	/** Milliseconds left in a timed run; undefined without a time limit. */
+	timeLeftMs?(): number | undefined;
+	/** The coordinator's swarm_finish rule, with the time left in a timed run. */
+	finishRule?(): string;
 	stopMember(id: MemberId): Promise<string>;
 	post(draft: { to?: string[]; text: string; kind?: "message" | "result"; ref?: number }): BoardEntry;
 	read(since: number | undefined, limit?: number): { entries: BoardEntry[]; last: number };
@@ -382,10 +387,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The controller decides whether a mention may start a coordinator turn (turn limit and budget);
 		// otherwise the posts join the session's current turn as follow-ups.
 		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
+			const left = live?.timeLeftMs?.();
+			const clock = left === undefined ? "" : ` · about ${Math.round(left / 60_000)} minutes remain`;
 			pi.sendMessage(
 				{
 					customType: "swarm",
-					content: `Board posts for you (@coordinator):\n\n${entries.map(formatEntry).join("\n\n")}`,
+					content: `Board posts for you (@coordinator)${clock}:\n\n${entries.map(formatEntry).join("\n\n")}`,
 					display: true,
 				},
 				opts.triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
@@ -428,11 +435,16 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			refresh();
 			const snap = swarm.snapshot();
 			const briefs = snap.posts.filter((p) => p.kind === "brief").map((p) => p.seq);
+			const prompt = swarm.coordinatorPrompt?.() ?? "";
+			// One finish rule, from the controller: SWARM.md's {{finish}}, or stated here when a custom
+			// coordinator section leaves it out.
+			const rule = swarm.finishRule?.() ?? "Call swarm_finish once @verifier has signed off.";
 			return [
-				...(swarm.coordinatorPrompt ? [swarm.coordinatorPrompt(), "\n\n"] : []),
+				...(prompt ? [prompt, "\n\n"] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
-				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member), read_board to catch up,",
-				`and swarm_finish once @verifier has signed off and you have proposed the merge${policy.merge === "user" ? " for the user to run" : ""}. Do not edit the members' files yourself.`,
+				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member) and read_board to catch up.",
+				...(prompt.includes(rule) ? [] : [rule]),
+				`Propose the merge${policy.merge === "user" ? " for the user to run" : ""} in swarm_finish's summary. Do not edit the members' files yourself.`,
 			].join(" ");
 		};
 
@@ -525,11 +537,20 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			name: "swarm_finish",
 			label: "Finish swarm",
 			description:
-				"End the swarm once the verifier has signed off: stops members, removes clean worktrees (branches stay) and writes results.json.",
+				"End the swarm once the verifier has signed off: stops members, removes clean worktrees (branches stay) and writes results.json. In a timed run it is refused until the time warning, unless blocker names what stops all useful work.",
 			defaultActive: false,
-			parameters: Type.Object({ summary: Type.String({ description: "What was done and which branches to merge" }) }),
+			parameters: Type.Object({
+				summary: Type.String({ description: "What was done and which branches to merge" }),
+				blocker: Type.Optional(
+					Type.String({
+						description:
+							"Only in a timed run, to finish before the time warning: the blocker that stops all useful work",
+					}),
+				),
+			}),
 			async execute(_id, params) {
-				const r = await needLive().finish(params.summary);
+				const r = await needLive().finish(params.summary, params.blocker);
+				if ("refused" in r) return { content: text(r.refused), details: {} };
 				refresh();
 				return {
 					content: text(

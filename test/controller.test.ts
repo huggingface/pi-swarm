@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { SwarmController } from "../src/controller/controller.ts";
+import { type RunResults, SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
 import { type Script, StubModel } from "./helpers/stub-model.ts";
@@ -220,7 +220,7 @@ describe("SwarmController with real Pi children", () => {
 			// Leave an edit in the worktree: cleanup must keep it.
 			const wt = join(c.runDir, "worktrees", "worker-1");
 			if (existsSync(wt)) writeFileSync(join(wt, "draft.py"), "x = 1\n");
-			const results = await c.finish("All done");
+			const results = (await c.finish("All done")) as RunResults;
 			expect(results.outcome).toBe("done");
 			expect(results?.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
 			expect(readFileSync(join(wt, "draft.py"), "utf8")).toBe("x = 1\n");
@@ -595,6 +595,103 @@ describe("SwarmController with real Pi children", () => {
 		expect(results.prompts.sources.at(-1)).toBe(join(cwd, "SWARM.md"));
 		expect(results.members["worker-1"]?.toolErrors).toBe(1);
 	}, 90_000);
+
+	it("a timed run refuses swarm_finish before the time warning, unless a blocker is named", async () => {
+		const cwd = repo();
+		let now = Date.now();
+		const make = () =>
+			track(
+				new SwarmController({
+					cwd,
+					plan: plan(),
+					policy: { ...DEFAULT_POLICY, timeLimitMinutes: 20, warnMinutes: 5 },
+					pi: { command: process.execPath, args: [CLI] },
+					memberExtension: MEMBER_EXT,
+					env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+					monitorIntervalMs: 300,
+					clock: () => now,
+				}),
+			);
+		hook = () => ({ tool: "swarm_wait" });
+		const c: SwarmController = make();
+		try {
+			await c.start();
+			// The coordinator is told the time left, and one finish rule: the old sign-off rule is gone.
+			const prompt = c.coordinatorPrompt();
+			expect(prompt).toContain("This run has a time budget: about 20 minutes remain.");
+			expect(prompt).toContain("Call swarm_finish only in the last 5 minutes");
+			expect(prompt).not.toContain("Call swarm_finish when");
+			expect(c.timeLeftMs()).toBe(20 * 60_000);
+
+			// Verifier signed off at minute 8 (kernels-pilot-3 stopped at 7.7): refused, with keep-going.
+			now += 8 * 60_000;
+			const refused = await c.finish("All 10 kernels landed and verified");
+			expect(refused).toEqual({
+				refused: expect.stringContaining("swarm_finish refused: about 12 of the run's 20 minutes remain"),
+			});
+			expect((refused as { refused: string }).refused).toContain("There is still time left, so do not stop yet.");
+			expect(c.results).toBeUndefined();
+			expect(c.snapshot().members.every((m) => m.state !== "stopped")).toBe(true);
+
+			// In the last 5 minutes it is accepted, with no blocker.
+			now += 8 * 60_000;
+			const done = (await c.finish("Verified at abc123")) as RunResults;
+			expect(done.outcome).toBe("done");
+			expect(done.earlyFinish).toBeUndefined();
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+
+		// A stated blocker ends a run early, and the board and results.json say why.
+		now = Date.now();
+		hook = () => ({ tool: "swarm_wait" });
+		const d: SwarmController = make();
+		try {
+			await d.start();
+			now += 3 * 60_000;
+			const early = (await d.finish("Stopped", "the provider returns 503 for every request")) as RunResults;
+			expect(early.outcome).toBe("done");
+			expect(early.earlyFinish).toEqual({ minutesLeft: 17, blocker: "the provider returns 503 for every request" });
+			const note = d.board.entries.find((e) => e.from === "system" && e.text.includes("finished early"));
+			expect(note?.text).toBe(
+				"@coordinator finished early, with about 17 minutes left, for a blocker: the provider returns 503 for every request",
+			);
+			expect(JSON.parse(readFileSync(join(d.runDir, "results.json"), "utf8")).earlyFinish.blocker).toMatch(/503/);
+		} finally {
+			hook = undefined;
+			await d.stop();
+		}
+	}, 90_000);
+
+	it("without a time limit, swarm_finish works as before: once the verifier signs off", async () => {
+		const cwd = repo();
+		hook = () => ({ tool: "swarm_wait" });
+		const c: SwarmController = track(
+			new SwarmController({
+				cwd,
+				plan: plan(),
+				policy: { ...DEFAULT_POLICY },
+				pi: { command: process.execPath, args: [CLI] },
+				memberExtension: MEMBER_EXT,
+				env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+				monitorIntervalMs: 300,
+			}),
+		);
+		try {
+			await c.start();
+			expect(c.timeLeftMs()).toBeUndefined();
+			// In kernels-pilot-3 the coordinator checked the shared branch out, and members' pushes to it were refused.
+			expect(c.coordinatorPrompt()).toContain("never check it out where members push");
+			expect(c.coordinatorPrompt()).toContain(
+				`Call swarm_finish when @verifier has signed off on a commit of \`${c.branch}\`, saying which commit.`,
+			);
+			expect(((await c.finish("done")) as RunResults).outcome).toBe("done");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 60_000);
 
 	it("a timed run sends the time warning, keep-going and final round, then stops itself", async () => {
 		const cwd = repo();
