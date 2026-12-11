@@ -36,7 +36,7 @@ pi --provider llamacpp --model nanbeige4.3-3b
 ```
 
 ```text
-/swarm Build a tiny word-count tool. One worker writes wordcount.py with a function count(text) returning (lines, words, chars) and a CLI that prints them for a file path. Another worker writes test_wordcount.py with three unittest tests for count(). Use relative paths and commit to the team branch. A verifier then runs python3 -m unittest -v on the team branch and reports the result. Finish only after the verifier reports.
+/swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
 ```
 
 The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, troubleshooting and teardown.

@@ -64,7 +64,9 @@ If the file already exists, add the `llamacpp` entry under its `providers` inste
 
 ## 4. Run a swarm
 
-In any git repository with at least one commit, start Pi on the model:
+pi-swarm needs to run inside a git repository with at least one commit, since each member works on its own branch.
+
+Start Pi there on the model:
 
 ```sh
 pi --provider llamacpp --model nanbeige4.3-3b
@@ -73,7 +75,7 @@ pi --provider llamacpp --model nanbeige4.3-3b
 Then type:
 
 ```text
-/swarm Build a tiny word-count tool. One worker writes wordcount.py with a function count(text) returning (lines, words, chars) and a CLI that prints them for a file path. Another worker writes test_wordcount.py with three unittest tests for count(). Use relative paths and commit to the team branch. A verifier then runs python3 -m unittest -v on the team branch and reports the result. Finish only after the verifier reports.
+/swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
 ```
 
 Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the tool and its tests are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
