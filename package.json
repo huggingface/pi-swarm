@@ -34,6 +34,7 @@
 		"typecheck": "tsc --noEmit",
 		"test": "vitest --run",
 		"check": "npm run lint && npm run typecheck && npm run test",
+		"check:lockfile": "node scripts/check-lockfile-age.mjs",
 		"capture": "node scripts/capture/capture.mjs"
 	},
 	"peerDependencies": {
@@ -43,8 +44,8 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.10",
-		"@earendil-works/pi-coding-agent": "1.9.0",
-		"@earendil-works/pi-tui": "1.9.0",
+		"@earendil-works/pi-coding-agent": "1.8.0",
+		"@earendil-works/pi-tui": "1.8.0",
 		"@types/node": "^24.0.0",
 		"typebox": "1.4.8",
 		"typescript": "5.9.3",

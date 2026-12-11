@@ -10,7 +10,7 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
-Requires Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.9 (install: `npm i -g @earendil-works/pi-coding-agent`).
+Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`).
 
 ```bash
 git clone https://github.com/huggingface/pi-swarm.git
@@ -97,7 +97,10 @@ These are real Pi 1.9.0 captures of the fixture scenes (`/swarm demo …`). `npm
 npm run lint       # biome
 npm run typecheck  # tsc
 npm test           # vitest: unit tests, plus real Pi children against a scripted stub model
+npm run check:lockfile  # fail if a locked version was published under 3 days ago
 ```
+
+Some npm mirrors refuse versions published in the last few days, so CI fails if `package-lock.json` pins one. To bump a dependency, regenerate the lockfile with `npm install --before=<date at least 3 days ago>`.
 
 The integration tests point Pi's `huggingface` provider at a local stub through a temporary `models.json`, so CI makes no paid calls.
 
