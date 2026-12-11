@@ -110,19 +110,30 @@ Pi shows the plan card: the goal, `model qwen3.5-9b · llamacpp`, `@coordinator`
    #6  11:46  tests → coordinator, ver…  @coordinator Claimed: sum.test.mjs - write node:test tests verifying sum(2, 3) === 5 and sum(-1, 1) === 0
    ```
 
-3. **Commit SHAs and wakes.** A worker lands its commit on `swarm/<run-id>/main` and mentions who acts next. Parked members it mentions switch from `waiting` to `woken`.
+3. **Commit SHAs and wakes.** A worker lands its commit on `swarm/<run-id>/main` and mentions who acts next. A member that has called `swarm_wait` shows `○ … waiting … parked` until a post mentions it, then wakes.
 
    ```text
-   #8  11:49  impl → tests, verifier    Landed sum.mjs with commit SHA e4e66ee. @tests, @verifier you can check it out.
+   #8   11:49  impl → tests, verifier    Landed sum.mjs with commit SHA e4e66ee. @tests, @verifier you can check it out.
+     ○ verifier   waiting   ↑  33k ↓  713       $0  ctx  3.8k  parked · Waiting for @tests to po…
+   #13  12:12  tests → coordinator, ver… Landed sum.test.mjs with commit SHA 54e4e8a. Tests pass on both sum.mjs and sum.test.mjs.
    ```
 
-4. **The verifier's report.** Once both commits are on the team branch, `@verifier` runs `node --test` and posts the result and commit to `@coordinator`. The post arrives in your Pi session as a message headed `@verifier → you · #<post> · <time>`.
+4. **The verifier's report.** The mention wakes `@verifier`, which runs `node --test` on the team branch and reports to `@coordinator`. In your session it arrives as `Board posts for you (@coordinator):` once the coordinator's current turn ends.
 
-5. **`swarm_finish`.** The coordinator proposes the merge and calls `swarm_finish`, which prints `Swarm finished (done). Cost $0.000. Branches are kept for the merge.` The tray then shows `done`.
+   ```text
+   #14  12:15  verifier → coordinator    @coordinator Tests pass on commit 54e4e8a (sum.test.mjs) and e4e66ee (sum.mjs). Ran `node --test` - 2 tests pass, 0 fail.
+   ```
 
-If the monitor flags a member, the tray turns to `⚠ stalled 9m on @tests` and the alert reaches your session as `@monitor → you`; see [Troubleshooting](#troubleshooting).
+5. **`swarm_finish`.** The coordinator proposes the merge and finishes. The tray then shows `⬡ smoke done`, and `results.json` is written.
 
-Watch from Pi (shortcuts work while the coordinator is busy; a `/swarm` command waits for its turn to end, or press `esc` first):
+   ```text
+   swarm_finish summary="Tests pass on commit 54e4e8a (sum.test.mjs) and e4e66ee (sum.mjs). …
+   Swarm finished (done). Cost $0.000. Branches are kept for the merge.
+   ```
+
+When the monitor flags a member, the tray turns to `⚠ stalled 15m on @tests` and the alert reaches your session as `@monitor → you`. See [Troubleshooting](#troubleshooting).
+
+Watch from Pi. Shortcuts act at once; a `/swarm` command typed while the coordinator is busy runs when its turn ends.
 
 ```text
 alt+s            board: roster, posts and the selected message (↑↓, enter, f follow, o open member, n nudge, esc back)
@@ -177,7 +188,13 @@ sudo sysctl iogpu.wired_limit_mb=24576   # 0 restores the default
 
 **The first replies take a minute or more.** Each member's first turn reads Pi's system prompt and tools, about 3,000 tokens, with four members sharing one GPU. Later turns reuse the cached prefix and start quickly. `llama-server`'s log in T1 shows `prompt processing … progress` while it works.
 
-**A member is `waiting` and nothing moves, or the tray shows `⚠ stalled`.** A waiting member is parked until someone `@mention`s it. Open the board with `alt+s` to see who it waits on, then press `n` to nudge it, or open triage with `alt+t` (`/swarm triage`) to deliver unread posts, compact or replace it. You can also tell the coordinator in Pi what to ask for.
+**A member is `waiting` and nothing moves, or the tray shows `⚠ stalled`.** A waiting member is parked until someone `@mention`s it. Open the board with `alt+s` to see who it waits on. Then open triage with `alt+t` (`/swarm triage`) and press `d` to deliver its unread posts, `n` to nudge it, or `c` or `k` to compact or replace it.
+
+**The verifier signed off, but the coordinator doesn't finish.** Posts for the coordinator wait until its current turn ends, and pressing `esc` mid-turn drops them. The board keeps every post, so tell the coordinator where to look:
+
+```text
+Read the board: @verifier signed off in #14. Propose the merge and call swarm_finish.
+```
 
 ## Teardown
 
@@ -187,3 +204,5 @@ rm -rf ~/swarm-smoke
 llama-server --cache-list                              # cached models
 rm -rf ~/.cache/huggingface/hub/models--unsloth--Qwen3.5-9B-GGUF   # frees 9.5 GB
 ```
+
+To undo the Pi side too, run `pi remove ~/pi-swarm` and restore `~/.pi/agent/models.json.bak`.
