@@ -64,9 +64,7 @@ If the file already exists, add the `llamacpp` entry under its `providers` inste
 
 ## 4. Run a swarm
 
-pi-swarm needs to run inside a git repository with at least one commit, since each member works on its own branch.
-
-Start Pi there on the model:
+Start Pi in your project folder on the model:
 
 ```sh
 pi --provider llamacpp --model nanbeige4.3-3b

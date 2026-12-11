@@ -13,7 +13,7 @@ export type MemberRole = "coordinator" | "worker" | "verifier" | "monitor";
  */
 export type MemberState = "starting" | "working" | "tool" | "waiting" | "stopped" | "killed" | "rules";
 
-export type WorkspaceKind = "session" | "worktree" | "shared" | "readonly" | "none";
+export type WorkspaceKind = "session" | "worktree" | "shared" | "readonly" | "folder" | "none";
 
 export interface Workspace {
 	kind: WorkspaceKind;
@@ -164,6 +164,12 @@ export interface SwarmPlan {
 	members: PlanMember[];
 	boardPath: string;
 	estimatedCostUsd?: number;
+	/**
+	 * The folder is not a git repository with a commit: each member works in a subfolder of its own
+	 * (workspace kind "folder"), with no worktrees, team branch or merge, and the subfolders are
+	 * copied into swarm-output/ at the end of the run.
+	 */
+	noGit?: boolean;
 }
 
 export interface SwarmSnapshot {

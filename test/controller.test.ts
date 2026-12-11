@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type RunResults, SwarmController } from "../src/controller/controller.ts";
+import { type FinishRefusal, type RunResults, SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -71,6 +71,20 @@ function repo(): string {
 	return dir;
 }
 
+/**
+ * What a worker and the verifier do before a finish: land a commit on the team branch, then the
+ * verifier reports on it (unless `report` is false).
+ */
+function land(c: SwarmController, cwd: string, report = true): string {
+	const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+	const head = g("rev-parse", c.branch);
+	const commit = g("commit-tree", `${head}^{tree}`, "-p", head, "-m", "landed");
+	g("update-ref", `refs/heads/${c.branch}`, commit);
+	if (report)
+		c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+	return commit;
+}
+
 function plan(): SwarmPlan {
 	return {
 		id: "t",
@@ -97,11 +111,13 @@ function controller(
 	mentions: BoardEntry[] = [],
 	onMention?: (e: BoardEntry[], o: { triggerTurn: boolean }) => void,
 	coordinatorUsage?: () => Usage,
+	extra: Partial<ConstructorParameters<typeof SwarmController>[0]> = {},
 ) {
 	const c: SwarmController = track(
 		new SwarmController({
+			...extra,
 			cwd,
-			plan: plan(),
+			plan: extra.plan ?? plan(),
 			policy: { ...DEFAULT_POLICY, ...policy },
 			pi: { command: process.execPath, args: [CLI] },
 			memberExtension: MEMBER_EXT,
@@ -221,6 +237,7 @@ describe("SwarmController with real Pi children", () => {
 			// Leave an edit in the worktree: cleanup must keep it.
 			const wt = join(c.runDir, "worktrees", "worker-1");
 			if (existsSync(wt)) writeFileSync(join(wt, "draft.py"), "x = 1\n");
+			land(c, cwd);
 			const results = (await c.finish("All done")) as RunResults;
 			expect(results.outcome).toBe("done");
 			expect(results?.worktrees.kept[0]?.reason).toMatch(/uncommitted/);
@@ -365,6 +382,12 @@ describe("SwarmController with real Pi children", () => {
 		await sleep(300);
 		expect(held).toEqual([]);
 		expect(b.board.entries.some((e) => e.text.startsWith("budget:"))).toBe(true);
+		// Nor do posts that arrive while the coordinator is mid-turn, once that turn ends.
+		b.setCoordinatorBusy(true);
+		b.board.postSync("verifier", { text: "@coordinator another" });
+		b.setCoordinatorBusy(false);
+		await sleep(300);
+		expect(held).toEqual([]);
 		await b.stop();
 
 		// Turn limit: with one turn allowed, the coordinator is woken only when no member runs,
@@ -399,10 +422,24 @@ describe("SwarmController with real Pi children", () => {
 			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(wakes);
 			c.setCoordinatorBusy(false);
 			await until(() => c!.snapshot().members.find((m) => m.id === "worker-1")!.wakes === wakes + 1, 20_000, "rewake");
-			// A coordinator already mid-turn takes new posts as follow-ups, without a new turn.
+			// Posts that arrive while the coordinator is mid-turn wait for the turn to end, then are
+			// admitted like any wake: with one slot, a member queued behind them waits too.
+			await until(
+				() => c!.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"),
+				20_000,
+				"idle",
+			);
+			const n = seen.length;
 			c.setCoordinatorBusy(true);
 			c.board.postSync("verifier", { text: "@coordinator fyi" });
-			expect(seen.at(-1)).toEqual({ trigger: false, busyChildren: expect.any(Number) });
+			c.board.postSync("verifier", { text: "@worker-1 and another" });
+			await sleep(1000);
+			expect(seen.length).toBe(n);
+			const before = c.snapshot().members.find((m) => m.id === "worker-1")!.wakes;
+			c.setCoordinatorBusy(false);
+			expect(seen.slice(n)).toEqual([{ trigger: true, busyChildren: 0 }]);
+			await sleep(1000);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(before);
 		} finally {
 			hook = undefined;
 			await c.stop();
@@ -652,6 +689,7 @@ describe("SwarmController with real Pi children", () => {
 
 			// In the last 5 minutes it is accepted, with no blocker.
 			now += 8 * 60_000;
+			land(c, cwd);
 			const done = (await c.finish("Verified at abc123")) as RunResults;
 			expect(done.outcome).toBe("done");
 			expect(done.earlyFinish).toBeUndefined();
@@ -669,7 +707,11 @@ describe("SwarmController with real Pi children", () => {
 			now += 3 * 60_000;
 			const early = (await d.finish("Stopped", "the provider returns 503 for every request")) as RunResults;
 			expect(early.outcome).toBe("done");
-			expect(early.earlyFinish).toEqual({ minutesLeft: 17, blocker: "the provider returns 503 for every request" });
+			expect(early.earlyFinish).toEqual({
+				minutesLeft: 17,
+				unmet: [`No member has landed a commit on \`${d.branch}\` yet.`],
+				blocker: "the provider returns 503 for every request",
+			});
 			const note = d.board.entries.find((e) => e.from === "system" && e.text.includes("finished early"));
 			expect(note?.text).toBe(
 				"@coordinator finished early, with about 17 minutes left, for a blocker: the provider returns 503 for every request",
@@ -703,6 +745,7 @@ describe("SwarmController with real Pi children", () => {
 			expect(c.coordinatorPrompt()).toContain(
 				`Call swarm_finish when @verifier has signed off on a commit of \`${c.branch}\`, saying which commit.`,
 			);
+			land(c, cwd);
 			expect(((await c.finish("done")) as RunResults).outcome).toBe("done");
 		} finally {
 			hook = undefined;
@@ -748,4 +791,238 @@ describe("SwarmController with real Pi children", () => {
 		expect(events).toContain("worker-1:agent_settled");
 		expect(events).toContain("verifier:tool_execution_end");
 	}, 60_000);
+
+	it("swarm_finish is refused until a commit lands and the verifier reports on it; a repeat in one turn ends the turn", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 30_000, "park");
+			const first = (await c.finish("All landed and verified")) as FinishRefusal;
+			expect(first.refused).toMatch(/^swarm_finish refused: the work is not done yet/);
+			expect(first.refused).toContain(`No member has landed a commit on \`${c.branch}\` yet.`);
+			expect(first.endTurn).toBeUndefined();
+			// The same call again in the same coordinator turn: nothing can have changed, so the turn ends.
+			const again = (await c.finish("All landed and verified")) as FinishRefusal;
+			expect(again.refused).toMatch(/refused again, and nothing has changed/);
+			expect(again.endTurn).toBe(true);
+			// A commit without a report since.
+			const a = land(c, cwd, false);
+			const unverified = (await c.finish("All landed and verified")) as FinishRefusal;
+			expect(unverified.refused).toMatch(/@verifier has not signed off on the last commit .* must name that commit/);
+			// A report on commit A does not cover commit B, landed after it; nor do posts that are not reports.
+			c.board.postSync("verifier", { text: `Checked ${a.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			const b = land(c, cwd, false);
+			c.board.postSync("verifier", { text: `@worker-1 is ${b.slice(0, 7)} ready for me?` });
+			c.board.postSync("verifier", { text: "@coordinator still checking, all good so far" });
+			// A status or question to the coordinator naming the latest commit is not a sign-off either.
+			c.board.postSync("verifier", { text: `@coordinator should I test ${b.slice(0, 7)} on big files too?` });
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain(b.slice(0, 7));
+			c.board.postSync("verifier", { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
+		} finally {
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("swarm_finish is refused while a member's turn is in progress, and the coordinator is told when all have ended", async () => {
+		const cwd = repo();
+		const mentions: BoardEntry[] = [];
+		const c = controller(cwd, {}, mentions, undefined, undefined, { finishGraceMs: 300 });
+		hook = (r) => {
+			if (r.member !== "worker-1") return undefined;
+			if (r.turn === 1 && r.step === 0) return { tool: "bash", args: { command: "sleep 2" } };
+			return undefined;
+		};
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 30_000, "park");
+			land(c, cwd);
+			c.post({ text: "@worker-1 one more case" });
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.state === "tool", 20_000, "bash");
+			const r = (await c.finish("Verified")) as FinishRefusal;
+			expect(r.refused).toContain("@worker-1 is still working (a turn is in progress).");
+			await until(
+				() => mentions.some((e) => e.from === "system" && e.text.startsWith("Every member has ended its turn")),
+				20_000,
+				"idle wake",
+			);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("only one swarm_finish is accepted, even two at once", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 30_000, "park");
+			land(c, cwd);
+			const both = await Promise.all([c.finish("first"), c.finish("second")]);
+			expect(both.filter((r) => "outcome" in r)).toHaveLength(1);
+			expect((both.find((r) => "refused" in r) as FinishRefusal).refused).toMatch(/already called/);
+			expect((await c.finish("third")) as FinishRefusal).toMatchObject({
+				refused: expect.stringMatching(/already called/),
+			});
+			expect(c.board.entries.filter((e) => e.from === "coordinator" && e.kind === "result").map((e) => e.text)).toEqual(
+				["first"],
+			);
+			expect(c.board.entries.filter((e) => e.from === "system" && /^done · /.test(e.text))).toHaveLength(1);
+		} finally {
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a finish lets a member's turn in progress end instead of aborting it mid-command", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 8_000 });
+		hook = (r) => {
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "bash", args: { command: "sleep 1.5 && echo late > late.txt" } };
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.state === "tool", 30_000, "bash");
+			const r = (await c.finish("Stopped", "the provider is down")) as RunResults;
+			expect(r.outcome).toBe("done");
+			expect(existsSync(join(c.runDir, "worktrees", "worker-1", "late.txt"))).toBe(true);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	const folderPlan = (): SwarmPlan => {
+		const p = plan();
+		return {
+			...p,
+			noGit: true,
+			members: p.members.map((m) =>
+				m.role === "worker" || m.role === "verifier" ? { ...m, workspace: { kind: "folder" as const } } : m,
+			),
+		};
+	};
+
+	it("outside a repository, members work in their own folders, and the run collects them without overwriting", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: folderPlan() });
+		const from = stub.requests.length;
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.every((m) => m.state !== "working" && m.state !== "tool"), 30_000, "park");
+			expect(c.board.entries.find((e) => e.text.startsWith("started"))?.text).toContain(
+				"no git repo: members work in their own subfolders",
+			);
+			const folder = (id: string) => join(c.runDir, "folders", id);
+			expect(existsSync(folder("worker-1")) && existsSync(folder("verifier"))).toBe(true);
+			const prompt = stub.requests.slice(from).find((r) => r.member === "worker-1")!.system;
+			expect(prompt).toContain(`your own folder at ${folder("worker-1")}`);
+			expect(prompt).not.toMatch(/git push|git rebase/);
+			// A handoff with nothing in the folder is not done.
+			const empty = (await c.finish("Done")) as FinishRefusal;
+			expect(empty.refused).toContain("@worker-1's folder is empty.");
+			mkdirSync(join(folder("worker-1"), "notes"), { recursive: true });
+			writeFileSync(join(folder("worker-1"), "reader.py"), "x = 1\n");
+			writeFileSync(join(folder("worker-1"), "notes", "a.txt"), "a\n");
+			c.board.postSync("worker-1", { text: "reader.py saved, @verifier please check", kind: "result" });
+			// A post that is not a sign-off (no kind result) does not count.
+			c.board.postSync("verifier", { text: "@coordinator checking reader.py now" });
+			expect(((await c.finish("Done")) as FinishRefusal).refused).toContain("@verifier has not signed off");
+			c.board.postSync("verifier", { text: "reader.py checked. @coordinator signed off.", kind: "result" });
+			// An edit after the sign-off undoes it.
+			writeFileSync(join(folder("worker-1"), "reader.py"), "x = 2\n");
+			expect(((await c.finish("Done")) as FinishRefusal).refused).toContain("changed after @verifier's sign-off");
+			writeFileSync(join(folder("worker-1"), "reader.py"), "x = 1\n");
+			// A file already in the output folder stays as it is.
+			const out = join(cwd, "swarm-output", c.runId, "worker-1");
+			mkdirSync(out, { recursive: true });
+			writeFileSync(join(out, "reader.py"), "mine\n");
+			const r = (await c.finish("Done")) as RunResults;
+			expect(r.outcome).toBe("done");
+			expect(r.output).toEqual({
+				dir: join(cwd, "swarm-output", c.runId),
+				copied: [join("worker-1", "notes", "a.txt")],
+				skipped: [join("worker-1", "reader.py")],
+			});
+			expect(readFileSync(join(out, "reader.py"), "utf8")).toBe("mine\n");
+			expect(readFileSync(join(out, "notes", "a.txt"), "utf8")).toBe("a\n");
+			expect(c.board.entries.at(-1)?.text).toMatch(
+				/1 files collected in .*kept the existing worker-1\/reader.py \(not overwritten\)/,
+			);
+		} finally {
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("in a repository with no commits, members work in their own folders and no branch is made", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
+		execFileSync("git", ["init", "-q"], { cwd });
+		const c = controller(cwd, {}, [], undefined, undefined, { plan: folderPlan() });
+		try {
+			await c.start();
+			expect(c.board.entries.find((e) => e.text.startsWith("started"))?.text).toContain(
+				"no git repo: members work in their own subfolders",
+			);
+			expect(existsSync(join(c.runDir, "folders", "worker-1"))).toBe(true);
+			expect(() => execFileSync("git", ["rev-parse", "--verify", "-q", c.branch], { cwd, stdio: "pipe" })).toThrow();
+		} finally {
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("posts for the coordinator that arrive in the turn that finishes the run are never delivered", async () => {
+		const cwd = repo();
+		const mentions: BoardEntry[] = [];
+		// The coordinator's admitted turn stays open: it is the turn that calls swarm_finish.
+		const c = controller(cwd, {}, mentions, () => {}, undefined, { finishGraceMs: 300 });
+		try {
+			await c.start();
+			await until(
+				() =>
+					c
+						.snapshot()
+						.members.filter((m) => m.id !== "coordinator")
+						.every((m) => m.state !== "working" && m.state !== "tool"),
+				30_000,
+				"park",
+			);
+			land(c, cwd);
+			const n = mentions.length;
+			c.setCoordinatorBusy(true);
+			c.board.postSync("worker-1", { text: "@coordinator one more thing" });
+			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
+			c.setCoordinatorBusy(false);
+			await sleep(300);
+			expect(mentions.slice(n).map((e) => e.text)).toEqual([]);
+		} finally {
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a stop while swarm_finish waits for turns to settle wins, and the finish posts nothing", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 5_000 });
+		hook = (r) => {
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "bash", args: { command: "sleep 3" } };
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.state === "tool", 30_000, "bash");
+			const finishing = c.finish("All done");
+			await sleep(300);
+			const stopped = await c.stop("user stop");
+			const r = (await finishing) as FinishRefusal;
+			expect(stopped.outcome).toBe("stopped");
+			expect(r.refused).toMatch(/The run ended while swarm_finish was checking it/);
+			expect(c.board.entries.some((e) => e.from === "coordinator" && e.kind === "result")).toBe(false);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
 });

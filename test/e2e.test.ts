@@ -57,12 +57,27 @@ const script: Script = (r) => {
 	}
 	if (r.step === 0) return { tool: "read_board" };
 	const seen = JSON.stringify(r.messages);
-	if (r.member === "worker-1" && r.step === 1 && r.turn === 0) {
+	// worker-1 lands reader.py on the team branch, then hands off.
+	if (r.member === "worker-1" && r.turn === 0 && r.step === 1) {
+		const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+		return {
+			tool: "bash",
+			args: {
+				command: `printf 'x = 1\\n' > reader.py && git add reader.py && git commit -qm reader && git push -q . HEAD:${branch}`,
+			},
+		};
+	}
+	if (r.member === "worker-1" && r.step === 2 && r.turn === 0) {
 		return { tool: "post_message", args: { text: "reader.py ready on swarm/worker-1, @verifier", kind: "result" } };
 	}
-	// The verifier signs off only once it has read the worker's result.
+	// The verifier signs off only once it has read the worker's result, naming the commit it checked.
 	if (r.member === "verifier" && r.step === 1 && seen.includes("reader.py ready") && !seen.includes("signed off")) {
-		return { tool: "post_message", args: { text: "Tests pass. @coordinator signed off." } };
+		const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+		return { tool: "bash", args: { command: `git rev-parse --short ${branch}` } };
+	}
+	if (r.member === "verifier" && r.step === 2 && !seen.includes("signed off")) {
+		const sha = /\b[0-9a-f]{7,40}\b/.exec(JSON.stringify(r.messages.at(-1)))?.[0];
+		return { tool: "post_message", args: { text: `Tests pass on ${sha}. @coordinator signed off.`, kind: "result" } };
 	}
 	return { tool: "swarm_wait" };
 };
@@ -158,8 +173,8 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			expect(r.members["worker-1"].wakes).toBe(1);
 			expect(r.members.verifier.wakes).toBe(1);
 			expect(r.totals.costUsd).toBeGreaterThan(0);
-			expect(stub.count("worker-1")).toBe(3);
-			expect(stub.count("verifier")).toBe(3);
+			expect(stub.count("worker-1")).toBe(4);
+			expect(stub.count("verifier")).toBe(4);
 			// The coordinator planned (2 requests) and finished after the verifier's mention (2 requests).
 			expect(stub.count("coordinator")).toBe(4);
 			// Exact cost: every stub reply has 1000 prompt tokens (400 cache reads, 100 cache writes, 500
@@ -169,13 +184,13 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			const PER = 0.00025;
 			const final = results();
 			expect(final.members.coordinator.costUsd).toBeCloseTo(4 * PER, 9);
-			expect(final.members["worker-1"].costUsd).toBeCloseTo(3 * PER, 9);
-			expect(final.members.verifier.costUsd).toBeCloseTo(3 * PER, 9);
-			expect(final.totals.costUsd).toBeCloseTo(10 * PER, 9);
+			expect(final.members["worker-1"].costUsd).toBeCloseTo(4 * PER, 9);
+			expect(final.members.verifier.costUsd).toBeCloseTo(4 * PER, 9);
+			expect(final.totals.costUsd).toBeCloseTo(12 * PER, 9);
 			// Every token category, for the coordinator (from its session) and the members (from their stats).
 			expect(final.members.coordinator).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
-			expect(final.members["worker-1"]).toMatchObject({ input: 1500, cacheRead: 1200, cacheWrite: 300, output: 300 });
-			expect(final.totals).toMatchObject({ input: 5000, cacheRead: 4000, cacheWrite: 1000, output: 1000 });
+			expect(final.members["worker-1"]).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
+			expect(final.totals).toMatchObject({ input: 6000, cacheRead: 4800, cacheWrite: 1200, output: 1200 });
 		} finally {
 			child.stdin.end();
 			child.kill("SIGTERM");
