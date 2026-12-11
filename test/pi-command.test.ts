@@ -1,11 +1,13 @@
 // How members launch Pi. A global npm install runs Pi through a `bin/pi` symlink, so argv[1] has
 // no `.js`; members must still get `node <cli.js>`, never a bare `node --mode rpc`.
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { piCommand } from "../src/index.ts";
+import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
+import { defaultFactory, piCommand } from "../src/index.ts";
+import { DEFAULT_POLICY } from "../src/policy.ts";
 
 const NODE = "/opt/node/bin/node";
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -60,24 +62,71 @@ describe("piCommand", () => {
 		expect(piCommand({}, [NODE, wrapper], NODE)).toEqual({ command: wrapper, args: [] });
 	});
 
-	it("falls back to the runtime itself when argv[1] is missing or not a file", () => {
-		expect(piCommand({}, [NODE], NODE)).toEqual({ command: NODE, args: [] });
-		expect(piCommand({}, [NODE, "/nonexistent/bin/pi"], NODE)).toEqual({ command: NODE, args: [] });
-		expect(piCommand({}, [NODE, tmpdir()], NODE)).toEqual({ command: NODE, args: [] });
+	it("fails clearly under Node when argv[1] is missing, broken or not a file", () => {
+		const { bin, cli } = globalInstall();
+		rmSync(cli);
+		for (const argv1 of [bin, cli, "/nonexistent/bin/pi", tmpdir()])
+			expect(() => piCommand({}, [NODE, argv1], NODE)).toThrow(`${argv1} is not a file. Set PI_SWARM_PI`);
+		expect(() => piCommand({}, [NODE], NODE)).toThrow(/script path is unknown.*reinstall Pi/);
+	});
+
+	it("runs a compiled Pi binary itself when argv[1] is not a script", () => {
+		const PI = "/usr/local/bin/pi";
+		expect(piCommand({}, [PI, "/$bunfs/root/pi"], PI)).toEqual({ command: PI, args: [] });
+		expect(piCommand({}, [PI], PI)).toEqual({ command: PI, args: [] });
 	});
 
 	it("PI_SWARM_PI takes precedence over argv[1]", () => {
 		const { bin, cli } = globalInstall();
 		const other = file("cli.mjs", "console.log('other');\n");
 		expect(piCommand({ PI_SWARM_PI: other }, [NODE, bin], NODE)).toEqual({ command: NODE, args: [other] });
-		expect(piCommand({ PI_SWARM_PI: "/missing/cli.js" }, [NODE, bin], NODE)).toEqual({
-			command: NODE,
-			args: ["/missing/cli.js"],
-		});
+		expect(() => piCommand({ PI_SWARM_PI: "/missing/cli.js" }, [NODE, bin], NODE)).toThrow(
+			"PI_SWARM_PI=/missing/cli.js is not a file",
+		);
+		expect(() => piCommand({ PI_SWARM_PI: "/missing/bin/pi" }, [NODE, bin], NODE)).toThrow(/reinstall Pi/);
 		expect(piCommand({ PI_SWARM_PI: "pi" }, [NODE, cli], NODE)).toEqual({ command: "pi", args: [] });
 		expect(piCommand({ PI_SWARM_PI: bin }, [NODE], NODE)).toEqual({ command: NODE, args: [cli] });
 		const wrapper = file("pi", "#!/bin/sh\nexit 0\n");
 		expect(piCommand({ PI_SWARM_PI: wrapper }, [NODE, bin], NODE)).toEqual({ command: wrapper, args: [] });
+	});
+
+	it("finds a bare PI_SWARM_PI name on PATH, never in the cwd", () => {
+		const onPath = file("pi", "#!/bin/sh\necho PATH pi\n");
+		const cwd = dirname(file("pi", "#!/usr/bin/env node\nconsole.log('local pi');\n"));
+		const was = process.cwd();
+		process.chdir(cwd);
+		try {
+			const pi = piCommand({ PI_SWARM_PI: "pi" }, [NODE, "/nonexistent/bin/pi"], NODE);
+			expect(pi).toEqual({ command: "pi", args: [] });
+			const r = spawnSync(pi.command, pi.args, { cwd, encoding: "utf8", env: { PATH: dirname(onPath) } });
+			expect(r.stdout.trim()).toBe("PATH pi");
+		} finally {
+			process.chdir(was);
+		}
+	});
+
+	it("resolves a relative PI_SWARM_PI path against the cwd it was set in", () => {
+		const cli = file("cli.js", "console.log('pi');\n");
+		const was = process.cwd();
+		process.chdir(dirname(cli));
+		try {
+			expect(piCommand({ PI_SWARM_PI: "./cli.js" }, [NODE], NODE)).toEqual({ command: NODE, args: [cli] });
+		} finally {
+			process.chdir(was);
+		}
+	});
+
+	it("refuses to start a swarm whose members could not launch", () => {
+		process.env.PI_SWARM_PI = "/nonexistent/bin/pi";
+		try {
+			expect(() =>
+				defaultFactory({ cwd: tmpdir(), plan: fixturePlan(), policy: DEFAULT_POLICY } as Parameters<
+					typeof defaultFactory
+				>[0]),
+			).toThrow("PI_SWARM_PI=/nonexistent/bin/pi is not a file");
+		} finally {
+			delete process.env.PI_SWARM_PI;
+		}
 	});
 
 	it("launches real Pi through a bin/pi symlink", () => {
