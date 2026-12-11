@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { type RunResults, SwarmController } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
+import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
 import { type Script, StubModel } from "./helpers/stub-model.ts";
 
@@ -598,7 +599,12 @@ describe("SwarmController with real Pi children", () => {
 
 	it("a timed run refuses swarm_finish before the time warning, unless a blocker is named", async () => {
 		const cwd = repo();
-		let now = Date.now();
+		// `now` is the monotonic clock the time limit runs on; `wall` is wall time, which can step.
+		let now = 1_000;
+		let wall = Date.now();
+		// A task's own keep-going section that states the finish rule: it must get the timed rule.
+		const prompts = loadPrompts(cwd);
+		prompts.sections["keep-going"] = "There is still time left, so do not stop yet. {{finish}}";
 		const make = () =>
 			track(
 				new SwarmController({
@@ -609,7 +615,9 @@ describe("SwarmController with real Pi children", () => {
 					memberExtension: MEMBER_EXT,
 					env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
 					monitorIntervalMs: 300,
-					clock: () => now,
+					clock: () => wall,
+					monotonic: () => now,
+					prompts,
 				}),
 			);
 		hook = () => ({ tool: "swarm_wait" });
@@ -622,6 +630,11 @@ describe("SwarmController with real Pi children", () => {
 			expect(prompt).toContain("Call swarm_finish only in the last 5 minutes");
 			expect(prompt).not.toContain("Call swarm_finish when");
 			expect(c.timeLeftMs()).toBe(20 * 60_000);
+			// A wall-clock step (NTP, suspend, a manual change) moves neither the deadline nor the window.
+			wall += 60 * 60_000;
+			expect(c.timeLeftMs()).toBe(20 * 60_000);
+			wall -= 2 * 60 * 60_000;
+			expect(c.timeLeftMs()).toBe(20 * 60_000);
 
 			// Verifier signed off at minute 8 (kernels-pilot-3 stopped at 7.7): refused, with keep-going.
 			now += 8 * 60_000;
@@ -629,7 +642,11 @@ describe("SwarmController with real Pi children", () => {
 			expect(refused).toEqual({
 				refused: expect.stringContaining("swarm_finish refused: about 12 of the run's 20 minutes remain"),
 			});
-			expect((refused as { refused: string }).refused).toContain("There is still time left, so do not stop yet.");
+			const keep = (refused as { refused: string }).refused;
+			expect(keep).toContain("There is still time left, so do not stop yet.");
+			// {{finish}} in keep-going is the timed rule, with the time left, not the untimed sign-off rule.
+			expect(keep).toContain("This run has a time budget: about 12 minutes remain.");
+			expect(keep).not.toContain("Call swarm_finish when");
 			expect(c.results).toBeUndefined();
 			expect(c.snapshot().members.every((m) => m.state !== "stopped")).toBe(true);
 
@@ -644,7 +661,7 @@ describe("SwarmController with real Pi children", () => {
 		}
 
 		// A stated blocker ends a run early, and the board and results.json say why.
-		now = Date.now();
+		now = 1_000;
 		hook = () => ({ tool: "swarm_wait" });
 		const d: SwarmController = make();
 		try {
