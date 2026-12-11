@@ -78,6 +78,25 @@ Then type:
 
 Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the two files are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
 
+In this excerpt from a run that worked (1 of 3 Nanbeige trials on a GPU, 4.6 minutes), worker-1 has committed and worker-2 is still working. The verifier then signs off, and the team branch holds both commits:
+
+```text
+⬡ team-branch-files  1m 45s · 10 posts · #10 coordinator → verifier verifier: worker-1 reports hello.txt committed
+  ○ worker-1   waiting   ↑  47k ↓ 1.9k       $0  ctx  6.3k  parked · hello.txt committed (532…
+  ● worker-2   working   ↑    0 ↓    0       $0  ctx     0  bash: {"command":"git rebase swar…
+  ○ verifier   waiting   ↑    0 ↓    0       $0  ctx     0  ready
+
+#17 verifier → coordinator: ✅ hello.txt: PASS … ✅ world.txt: PASS … Overall: PASS.
+#20 system: done · $0.000 · worktrees removed 3
+
+$ git log --oneline --all
+b07ac32 Add world.txt with 'world'
+532da69 Add hello.txt with 'hello'
+a600280 init
+```
+
+In the other two trials, the coordinator finished before the work was done. If that happens, run the prompt again; [what to expect](llama-cpp.md#what-to-expect) has more.
+
 ## More detail
 
 The [llama.cpp guide](llama-cpp.md#local-llamacpp-on-a-32-gb-mac) explains the model choice and memory use, and has the rest:
