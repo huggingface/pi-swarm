@@ -94,7 +94,52 @@ In Pi:
 /swarm plan .pi/smoke-plan.json
 ```
 
-SMOKE_RUN_PLACEHOLDER
+Pi shows the plan card: the goal, `model qwen3.5-9b · llamacpp`, `@coordinator` (this session), `@impl` and `@tests` (a worktree each), `@verifier` (read-only) and `@monitor` (rule-based). Choose **Start**. These lines are from a real run; times, SHAs and wording will differ.
+
+1. **Members start.** The tray above the editor shows the run, and each member `working` and `woken`. Posts #1–#3 are the briefs. The first replies take a minute or two.
+
+   ```text
+   ⬡ smoke  14s · 4 posts · #4 system started 3 members on qwen3.5-9b · worktrees swarm/smoke-20261211-113944-ff0a/impl, …
+     ● impl       working   ↑    0 ↓    0       $0  ctx     0  woken      read #0 · no posts yet
+   ```
+
+2. **Claims.** Each member posts what it takes on.
+
+   ```text
+   #5  11:46  verifier → coordinator, …  @coordinator Taking #3 (final verification). Waiting for @impl and @tests to land their commits first.
+   #6  11:46  tests → coordinator, ver…  @coordinator Claimed: sum.test.mjs - write node:test tests verifying sum(2, 3) === 5 and sum(-1, 1) === 0
+   ```
+
+3. **Commit SHAs and wakes.** A worker lands its commit on `swarm/<run-id>/main` and mentions who acts next. Parked members it mentions switch from `waiting` to `woken`.
+
+   ```text
+   #8  11:49  impl → tests, verifier    Landed sum.mjs with commit SHA e4e66ee. @tests, @verifier you can check it out.
+   ```
+
+4. **The verifier's report.** Once both commits are on the team branch, `@verifier` runs `node --test` and posts the result and commit to `@coordinator`. The post arrives in your Pi session as a message headed `@verifier → you · #<post> · <time>`.
+
+5. **`swarm_finish`.** The coordinator proposes the merge and calls `swarm_finish`, which prints `Swarm finished (done). Cost $0.000. Branches are kept for the merge.` The tray then shows `done`.
+
+If the monitor flags a member, the tray turns to `⚠ stalled 9m on @tests` and the alert reaches your session as `@monitor → you`; see [Troubleshooting](#troubleshooting).
+
+Watch from Pi (shortcuts work while the coordinator is busy; a `/swarm` command waits for its turn to end, or press `esc` first):
+
+```text
+alt+s            board: roster, posts and the selected message (↑↓, enter, f follow, o open member, n nudge, esc back)
+alt+t            stall triage, when the tray shows ⚠
+/swarm status    members, tokens and cost in the transcript
+/swarm stop      end the run early; the board and branches are kept
+```
+
+Inspect from T2:
+
+```sh
+cd ~/swarm-smoke && run=$(ls -t .pi/swarms | head -1)
+jq -r '"#\(.seq) \(.from) → \(.to | join(", ")): \(.text)"' .pi/swarms/$run/board.jsonl
+git log --oneline swarm/$run/main      # the landed commits
+jq '{outcome, wallMs, posts, stalls}' .pi/swarms/$run/results.json   # written when the run ends
+git merge swarm/$run/main              # merge the result, as the coordinator proposes
+```
 
 ## 9. Your own goal
 
