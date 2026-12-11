@@ -2,8 +2,8 @@
 // `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
 // controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
@@ -91,17 +91,76 @@ export type SwarmFactory = (
 	>,
 ) => LiveSwarm;
 
-/** How to launch Pi for members: the running Pi's own runtime and CLI script. */
-export function piCommand(): { command: string; args: string[] } {
-	const override = process.env.PI_SWARM_PI;
-	if (override)
-		return /\.(c|m)?js$/.test(override)
-			? { command: process.execPath, args: [override] }
-			: { command: override, args: [] };
-	const script = process.argv[1] ?? "";
-	return /\.(c|m)?js$/.test(script)
-		? { command: process.execPath, args: [script] }
-		: { command: process.execPath, args: [] };
+export type PiLaunch = { command: string; args: string[] };
+
+const JS_SCRIPT = /\.(c|m)?js$/;
+
+/** True when `file` starts with a shebang that runs Node (`#!/usr/bin/env node`, `#!/opt/bin/node`). */
+function hasNodeShebang(file: string): boolean {
+	let fd: number | undefined;
+	try {
+		fd = openSync(file, "r");
+		const head = Buffer.alloc(256);
+		const n = readSync(fd, head, 0, head.length, 0);
+		const line = head.subarray(0, n).toString("utf8").split("\n", 1)[0] ?? "";
+		return /^#!.*\bnode(\s|$)/.test(line);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/**
+ * How to run the Pi script at `path` with this runtime. Symlinks are resolved first: a global npm
+ * install runs Pi through `bin/pi -> .../dist/bundle/cli.js`, so the path Pi sees in argv[1] has no
+ * `.js`. A Node script (by extension or shebang) runs under `execPath`; any other existing file is
+ * executed directly (a wrapper script); undefined when `path` does not exist.
+ */
+export function scriptLaunch(path: string, execPath = process.execPath): PiLaunch | undefined {
+	let real: string;
+	try {
+		real = realpathSync(path);
+		if (!statSync(real).isFile()) return undefined;
+	} catch {
+		return undefined;
+	}
+	if (JS_SCRIPT.test(real) || hasNodeShebang(real)) return { command: execPath, args: [real] };
+	return { command: path, args: [] };
+}
+
+/** True when the runtime is Node itself, so Pi must be a script it runs (not a compiled `pi` binary). */
+function isNodeRuntime(execPath: string): boolean {
+	return /^node(js)?\d*(\.exe)?$/i.test(basename(execPath));
+}
+
+/**
+ * How to launch Pi for members: `PI_SWARM_PI` when set, else the running Pi's own CLI script
+ * (`argv[1]`) under its own runtime, else the runtime itself when it is a compiled Pi binary.
+ * A bare `PI_SWARM_PI` name (`pi`) is left for spawn to find on PATH, never in the cwd. Throws,
+ * before any member is spawned, when the script cannot be found.
+ */
+export function piCommand(
+	env: NodeJS.ProcessEnv = process.env,
+	argv: readonly string[] = process.argv,
+	execPath = process.execPath,
+): PiLaunch {
+	const fix = "Set PI_SWARM_PI to Pi's cli.js or to a pi command on PATH, or reinstall Pi.";
+	const override = env.PI_SWARM_PI;
+	if (override) {
+		const isPath = JS_SCRIPT.test(override) || override.includes("/") || override.includes(sep);
+		if (!isPath) return { command: override, args: [] };
+		const launch = scriptLaunch(resolve(override), execPath);
+		if (!launch) throw new Error(`PI_SWARM_PI=${override} is not a file. ${fix}`);
+		return launch;
+	}
+	const argv1 = argv[1];
+	const launch = argv1 ? scriptLaunch(argv1, execPath) : undefined;
+	if (launch) return launch;
+	if (!isNodeRuntime(execPath)) return { command: execPath, args: [] };
+	throw new Error(
+		`Cannot find the Pi CLI to launch members: ${argv1 ? `${argv1} is not a file` : "Pi's script path is unknown"}. ${fix}`,
+	);
 }
 
 export const defaultFactory: SwarmFactory = (opts) => {
