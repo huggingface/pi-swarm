@@ -2,7 +2,7 @@
 
 From a clean Apple-silicon Mac to a finished swarm on a local model: Nanbeige4.3-3B served by `llama-server`, with a coordinator, two workers and a verifier. Use two terminals: **T1** runs the server, **T2** everything else. Background, memory sizing and the fallback model are in [llama-cpp.md](llama-cpp.md#local-llamacpp-on-a-32-gb-mac).
 
-Steps marked 🍎 are macOS-specific: Homebrew, Metal, `sysctl`. Everything else was run as written on Linux.
+Steps marked 🍎 are macOS-specific: Homebrew, Metal, `sysctl`. The rest was run as written on Linux, on CPU: steps 2, 3, 6, 7 and the teardown, the server and tool-call checks of steps 4 and 5 on Nanbeige4.3-3B, and the start of its smoke run in step 8, where all members started and made tool calls. On CPU that run was too slow to finish, so the step 8 excerpts come from a full run of the same steps on Qwen3.5-4B. On a GPU, our board test ran Nanbeige through the whole smoke test 3 times (see [What to expect](#what-to-expect)).
 
 ## 1. Prerequisites 🍎
 
@@ -100,7 +100,7 @@ In Pi:
 /swarm plan .pi/smoke-plan.json
 ```
 
-Pi shows the plan card: the goal, `model nanbeige4.3-3b · llamacpp`, `@coordinator` (this session), `@impl` and `@tests` (a worktree each), `@verifier` (read-only) and `@monitor` (rule-based). Choose **Start**. A working run goes through the stages below; the lines are from real runs, and times, SHAs and wording will differ.
+Pi shows the plan card: the goal, `model nanbeige4.3-3b · llamacpp`, `@coordinator` (this session), `@impl` and `@tests` (a worktree each), `@verifier` (read-only) and `@monitor` (rule-based). Choose **Start**. A working run goes through the stages below. The first excerpt is from a Nanbeige4.3-3B run; the others are from a full run of this smoke test on Qwen3.5-4B, on CPU. Times, SHAs and wording will differ.
 
 1. **Members start.** The tray above the editor shows the run, and each member `working` and `woken`. Posts #1–#3 are the briefs. The first replies take a minute or two.
 
@@ -139,8 +139,6 @@ Pi shows the plan card: the goal, `model nanbeige4.3-3b · llamacpp`, `@coordina
 
 When the monitor flags a member, the tray turns to `⚠ stalled 15m on @tests` and the alert reaches your session as `@monitor → you`. See [Troubleshooting](#troubleshooting).
 
-**What to expect.** Nanbeige4.3-3B is a 3B model, and in our board test it coordinated properly in about one run in three. In the others, the coordinator did the work itself or the verifier lost track of which commits to test. If a run goes wrong, open the board (`alt+s`) to see where, then make a fresh `$SMOKE` (step 7) and run it again. Keep plans this small. For a stronger but slower model, serve [Qwen3.5-9B](llama-cpp.md#serve-the-model) in T1 and start Pi with `--model qwen3.5-9b`.
-
 Watch from Pi. `/swarm` commands and shortcuts work while the coordinator is busy. With a subcommand typed out in full, the first `Enter` accepts the menu's suggestion and the second runs it.
 
 ```text
@@ -159,6 +157,10 @@ git log --oneline swarm/$run/main
 jq '{outcome, wallMs, posts, stalls}' .pi/swarms/$run/results.json
 git merge swarm/$run/main
 ```
+
+### What to expect
+
+Nanbeige4.3-3B is a 3B model. In our board test (3 trials of this smoke plan on llama.cpp on a GPU), it completed the full cycle of claims, commits, the verifier's sign-off and `swarm_finish` in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. If a run goes wrong, open the board (`alt+s`) to see where, then make a fresh `$SMOKE` (step 7) and run it again. Keep plans this small. For a stronger but slower model, serve [Qwen3.5-9B](llama-cpp.md#serve-the-model) in T1 and start Pi with `--model qwen3.5-9b`.
 
 ## 9. Your own goal
 

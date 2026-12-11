@@ -110,10 +110,10 @@ sudo sysctl iogpu.wired_limit_mb=24576
    { "maxActiveTurns": 4 }
    ```
 
-3. Start Pi on the local model, then plan as usual:
+3. Start Pi on the local model with the extension, then plan as usual. Drop `-e /path/to/pi-swarm` if you ran `pi install` on it:
 
    ```sh
-   pi --provider llamacpp --model nanbeige4.3-3b
+   pi -e /path/to/pi-swarm --provider llamacpp --model nanbeige4.3-3b
    ```
 
    `/swarm <goal>` asks the model for 2–4 members. With `-np 4`, ask for two workers and a verifier in the goal. With `-np 3`, ask for two workers and no verifier. Requests beyond the slot count wait in `llama-server`'s queue.
@@ -122,4 +122,4 @@ sudo sysctl iogpu.wired_limit_mb=24576
 
 [smoke-plan.json](smoke-plan.json) is a fixed team of a coordinator, two workers and a verifier with a two-file task, which you can run as often as you like in a throwaway repository. The [quickstart](quickstart-llama-cpp-mac.md#8-run-the-smoke-swarm-t2) has the commands and the lines a working run prints. In order: `@impl` and `@tests` claim their files; each lands a commit and posts its SHA, which wakes the members it mentions; `@verifier` runs `node --test` and reports to `@coordinator`; the coordinator calls `swarm_finish`.
 
-Expect Nanbeige4.3-3B to get there in about one run in three. In the other runs of our board test, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Re-run in a fresh repository, keep the plan this small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger choice when Nanbeige keeps failing.
+In our board test (3 trials of this plan on llama.cpp on a GPU), Nanbeige4.3-3B got there in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Re-run in a fresh repository, keep the plan this small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger choice when Nanbeige keeps failing.

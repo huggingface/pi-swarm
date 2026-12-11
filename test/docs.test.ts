@@ -178,4 +178,15 @@ describe("Mac quickstart", () => {
 		for (const t of targets)
 			expect(t, t).toMatch(/^("\$SMOKE"|~\/\.cache\/huggingface\/hub\/models--[\w.-]+--[\w.-]+)$/);
 	});
+
+	it("loads the extension in every Pi command, with -e where the page has no pi install step", () => {
+		for (const page of ["docs/quickstart-llama-cpp-mac.md", "docs/llama-cpp.md"]) {
+			const text = read(page);
+			const installs = /^pi install \S+$/m.test(text);
+			for (const [cmd] of text.matchAll(/^\s*(?:cd \S+ && )?pi (?:-e \S+ )?--provider llamacpp .*$/gm)) {
+				if (!installs) expect(cmd, `${page}: ${cmd}`).toMatch(/\bpi -e \S+ /);
+			}
+		}
+		expect(/^pi install ~\/pi-swarm$/m.test(quickstart)).toBe(true);
+	});
 });
