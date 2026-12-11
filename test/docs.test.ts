@@ -12,6 +12,8 @@ const quickstart = read("docs/quickstart-llama-cpp-mac.md");
 /** Both llama.cpp pages: every check below holds for each command and config in either. */
 const doc = `${read("docs/llama-cpp.md")}\n${quickstart}`;
 const modelsPath = join(root, "docs/llama-cpp.models.json");
+/** The model the Mac quickstart and section serve. */
+const MAC = "nanbeige4.3-3b";
 const provider = JSON.parse(read("docs/llama-cpp.models.json")).providers.llamacpp;
 
 /** Each `llama-server` command in a shell block that serves a model, with its continuation lines joined. */
@@ -44,7 +46,7 @@ describe("llama.cpp docs", () => {
 		const reg = await registry();
 		expect(reg.getError()).toBeUndefined();
 		const ids = [...doc.matchAll(/--model (\S+)/g)].map((m) => (m[1] ?? "").replace(/[`.]+$/, ""));
-		expect(ids).toEqual(expect.arrayContaining(["qwen3.8-27b", "qwen3.5-9b", "lfm2.5-24b-a2b"]));
+		expect(ids).toEqual(expect.arrayContaining(["nanbeige4.3-3b", "qwen3.5-9b", "qwen3.8-27b"]));
 		for (const id of new Set(ids)) {
 			const model = reg.find("llamacpp", id);
 			expect(model, id).toBeDefined();
@@ -77,12 +79,12 @@ describe("llama.cpp docs", () => {
 		const raw = JSON.parse(read("docs/smoke-plan.json")) as PlanInput;
 		const plan = buildPlan(
 			raw,
-			hostedModelFrom({ id: "qwen3.5-9b", provider: "llamacpp", contextWindow: 65536, maxTokens: 16384 }),
+			hostedModelFrom({ id: MAC, provider: "llamacpp", contextWindow: 32768, maxTokens: 16384 }),
 		);
 		const thinking = plan.members.filter((m) => m.role !== "monitor");
 		expect(thinking.map((m) => m.id)).toEqual(["coordinator", "impl", "tests", "verifier"]);
 
-		const mac = commands.find((c) => flag(c, "--alias") === "qwen3.5-9b");
+		const mac = commands.find((c) => flag(c, "--alias") === MAC);
 		expect(Number(flag(mac ?? "", "-np"))).toBe(thinking.length);
 		const turns = [...doc.matchAll(/"maxActiveTurns": (\d+)/g)].map((m) => Number(m[1]));
 		expect(turns.length).toBeGreaterThan(0);
@@ -107,7 +109,7 @@ const all = (re: RegExp, text = quickstart) => [...text.matchAll(re)].map((m) =>
 
 describe("Mac quickstart", () => {
 	it("serves the same llama-server command as llama-cpp.md", () => {
-		const mac = commands.filter((c) => flag(c, "--alias") === "qwen3.5-9b").map((c) => c.trim().replace(/\s+/g, " "));
+		const mac = commands.filter((c) => flag(c, "--alias") === MAC).map((c) => c.trim().replace(/\s+/g, " "));
 		expect(mac.length).toBe(2);
 		expect(mac[1]).toBe(mac[0]);
 	});
@@ -118,20 +120,25 @@ describe("Mac quickstart", () => {
 		const pi = pkg.devDependencies["@earendil-works/pi-coding-agent"];
 		expect(all(/pi-coding-agent@(\d[\d.]*\d)/g)).toEqual([pi]);
 		expect(all(/pi-coding-agent@(\d[\d.]*\d)/g, readme)).toEqual([pi]);
-		expect(all(/pi --version\s+# (\S+)/g)).toEqual([pi]);
+		expect(quickstart).toMatch(/\npi --version\n/);
+		expect(all(/It prints `(\S+)`/g)).toEqual([pi]);
 		const dates = (text: string) => [...new Set(all(/--before=(\d{4}-\d{2}-\d{2})/g, text))];
 		expect(dates(quickstart)).toHaveLength(1);
 		expect(dates(quickstart)).toEqual(dates(readme));
-		expect(all(/node -v\s+# v(\S+) or later/g)).toEqual([pkg.engines.node.replace(/^>=/, "")]);
+		expect(all(/`node -v` should print v(\S+) or later/g)).toEqual([pkg.engines.node.replace(/^>=/, "")]);
 	});
 
 	it("every repo path it copies and every link and anchor it uses exist", () => {
 		const paths = all(/~\/pi-swarm\/([\w./-]+)/g).map((p) => p.replace(/[.]$/, ""));
 		expect(paths).toEqual(expect.arrayContaining(["docs/llama-cpp.models.json", "docs/smoke-plan.json"]));
 		for (const p of paths) expect(existsSync(join(root, p)), p).toBe(true);
-		for (const [, file, anchor] of quickstart.matchAll(/\]\(([\w.-]*\.md)?(?:#([\w-]+))?\)/g)) {
-			const target = file ? read(join("docs", file)) : quickstart;
-			if (anchor) expect(anchors(target), `${file ?? ""}#${anchor}`).toContain(anchor);
+		for (const page of ["docs/quickstart-llama-cpp-mac.md", "docs/llama-cpp.md"]) {
+			const text = read(page);
+			for (const [, file, anchor] of text.matchAll(/\]\(([\w.-]*\.md)?(?:#([\w-]+))?\)/g)) {
+				if (file) expect(existsSync(join(root, "docs", file)), `${page}: ${file}`).toBe(true);
+				const target = file ? read(join("docs", file)) : text;
+				if (anchor) expect(anchors(target), `${page}: ${file ?? ""}#${anchor}`).toContain(anchor);
+			}
 		}
 		expect(read("README.md")).toContain("](docs/quickstart-llama-cpp-mac.md)");
 	});
@@ -142,8 +149,7 @@ describe("Mac quickstart", () => {
 		expect(ports.length).toBeGreaterThanOrEqual(4);
 		for (const p of ports) expect(p).toBe(port);
 		const ids = provider.models.map((m: { id: string }) => m.id);
-		for (const id of [...all(/"model": "([^"]+)"/g), ...all(/jq -r '\.data\[\]\.id'\s+# (\S+)/g)])
-			expect(ids).toContain(id);
+		for (const id of [...all(/"model": "([^"]+)"/g)]) expect(ids).toContain(id);
 	});
 
 	it("starts /swarm plan on the plan file the project setup copies in", () => {
@@ -154,8 +160,22 @@ describe("Mac quickstart", () => {
 	});
 
 	it("teardown removes the served model's cache directory", () => {
-		const mac = commands.find((c) => flag(c, "--alias") === "qwen3.5-9b") ?? "";
+		const mac = commands.find((c) => flag(c, "--alias") === MAC) ?? "";
 		const [org, repo] = (flag(mac, "-hf") ?? "").replace(/:.*$/, "").split("/");
 		expect(quickstart).toContain(`rm -rf ~/.cache/huggingface/hub/models--${org}--${repo}`);
+	});
+
+	it("has no comments in shell blocks, which interactive zsh would pass on as arguments", () => {
+		for (const [, block] of doc.matchAll(/```sh\n([\s\S]*?)```/g)) {
+			for (const line of (block ?? "").split("\n")) expect(line, line).not.toMatch(/(^|\s)#(\s|$)/);
+		}
+	});
+
+	it("runs the smoke test in a fresh mktemp directory and deletes only that and the model cache", () => {
+		expect(quickstart).toContain(`SMOKE=$(mktemp -d "\${TMPDIR:-/tmp}/swarm-smoke.XXXXXX")`);
+		const targets = all(/rm -rf (\S+)/g);
+		expect(targets).toContain('"$SMOKE"');
+		for (const t of targets)
+			expect(t, t).toMatch(/^("\$SMOKE"|~\/\.cache\/huggingface\/hub\/models--[\w.-]+--[\w.-]+)$/);
 	});
 });

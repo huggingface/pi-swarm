@@ -23,6 +23,15 @@
 					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
 				},
 				{
+					"id": "nanbeige4.3-3b",
+					"name": "Nanbeige4.3-3B Q8_0 (llama.cpp)",
+					"reasoning": true,
+					"input": ["text"],
+					"contextWindow": 32768,
+					"maxTokens": 16384,
+					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+				},
+				{
 					"id": "qwen3.5-9b",
 					"name": "Qwen3.5-9B Q8_0 (llama.cpp)",
 					"reasoning": true,

@@ -10,7 +10,7 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
-> **No API key?** [Run a swarm on your Mac with llama.cpp](docs/quickstart-llama-cpp-mac.md): every step from a clean 32 GB Apple-silicon Mac to a finished smoke run, on a local Qwen3.5-9B.
+> **No API key?** [Run a swarm on your Mac with llama.cpp](docs/quickstart-llama-cpp-mac.md): every step from a clean 32 GB Apple-silicon Mac to a finished smoke run, on a local Nanbeige4.3-3B.
 
 Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`). Behind an npm mirror that refuses recently published versions (`E451 … too new`), install with a cutoff date instead: `npm i -g --before=2026-12-06 @earendil-works/pi-coding-agent@1.8.0`.
 
