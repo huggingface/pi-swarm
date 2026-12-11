@@ -110,7 +110,7 @@ By default two members think at once. To let every slot run a turn at once, crea
 { "maxActiveTurns": 4 }
 ```
 
-In any git repository with at least one commit, start Pi on the local model and plan as usual:
+In your project folder, start Pi on the local model and plan as usual:
 
 ```sh
 pi --provider llamacpp --model qwen3.5-9b

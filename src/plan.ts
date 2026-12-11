@@ -46,7 +46,13 @@ export function estimateCost(model: HostedModel, members: number): number {
 	return (members * (60_000 * model.price.input + 8_000 * model.price.output)) / 1e6;
 }
 
-export function buildPlan(input: PlanInput, model: HostedModel): SwarmPlan {
+/**
+ * Bind a swarm_plan call to the session's model. With git false (the folder is not a git
+ * repository with a commit) every member gets a subfolder of its own, whatever the plan asked for:
+ * worktrees need a commit to branch from.
+ */
+export function buildPlan(input: PlanInput, model: HostedModel, opts: { git?: boolean } = {}): SwarmPlan {
+	const git = opts.git ?? true;
 	const id = slug(input.id || input.goal);
 	const seen = new Set(["coordinator", "monitor"]);
 	const members: PlanMember[] = [
@@ -54,14 +60,16 @@ export function buildPlan(input: PlanInput, model: HostedModel): SwarmPlan {
 			id: "coordinator",
 			role: "coordinator",
 			workspace: { kind: "session" },
-			brief: "Relays your instructions, answers questions and proposes the merge when @verifier signs off.",
+			brief: git
+				? "Relays your instructions, answers questions and proposes the merge when @verifier signs off."
+				: "Relays your instructions, answers questions and finishes the run when @verifier signs off.",
 		},
 	];
 	for (const m of input.members) {
 		const mid = slug(m.id);
 		if (seen.has(mid)) throw new Error(`Duplicate or reserved member id @${mid}`);
 		seen.add(mid);
-		const kind = m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree");
+		const kind = !git ? "folder" : (m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree"));
 		members.push({
 			id: mid,
 			role: m.role,
@@ -84,15 +92,48 @@ export function buildPlan(input: PlanInput, model: HostedModel): SwarmPlan {
 		members,
 		boardPath: `.pi/swarms/${id}-…/`,
 		estimatedCostUsd: estimateCost(model, children + 1),
+		...(git ? {} : { noGit: true }),
 	};
 }
 
-export const planningPrompt = (goal: string): string =>
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Rewrite absolute paths into the repository (root) in the briefs as repo-relative ones: each
+ * member works in its own worktree, and an absolute path would send its writes into the user's
+ * checkout instead. Returns the plan and the ids of the members whose briefs changed.
+ */
+export function relativeBriefs(plan: SwarmPlan, root: string): { plan: SwarmPlan; changed: string[] } {
+	const base = root.replace(/\/+$/, "");
+	if (!base) return { plan, changed: [] };
+	const under = new RegExp(`${escapeRe(base)}/+`, "g");
+	const bare = new RegExp(`${escapeRe(base)}(?![\\w./-])`, "g");
+	const changed: string[] = [];
+	const members = plan.members.map((m) => {
+		const brief = m.brief.replace(under, "").replace(bare, "the repository root");
+		if (brief === m.brief) return m;
+		changed.push(m.id);
+		return { ...m, brief };
+	});
+	return { plan: changed.length ? { ...plan, members } : plan, changed };
+}
+
+export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): string =>
 	[
 		`Plan a swarm for this goal: ${goal}`,
 		"",
 		"Look at the repository just enough to split the work. Then call swarm_plan once with a short id,",
 		"the goal, and 2-4 members: workers that each own distinct files, and one verifier that runs the tests.",
 		"Each brief names the owner's files, what done looks like, and who to @mention when finished.",
+		...(opts.git === false
+			? [
+					"This folder is not a git repository: each member will work in a subfolder of its own, with no",
+					"branches or commits, and may read this folder. Give each worker distinct outputs, named by their",
+					"path in its own subfolder. At the end, the subfolders are copied into swarm-output/ here.",
+				]
+			: [
+					"Name files by their path relative to the repository root (src/app.py), never by absolute path:",
+					"each member works in its own checkout, so an absolute path would point outside it.",
+				]),
 		"Do not start editing yourself.",
 	].join("\n");

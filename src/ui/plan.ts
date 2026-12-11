@@ -6,6 +6,9 @@ import { fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
 import { routeLabel } from "./model.ts";
 
+/** The plan card's notice for a folder that is not a git repository with a commit. */
+export const NO_GIT_NOTICE = "No git repo: members work in their own subfolders";
+
 export function workspaceLabel(m: PlanMember): string {
 	switch (m.workspace.kind) {
 		case "session":
@@ -14,6 +17,8 @@ export function workspaceLabel(m: PlanMember): string {
 			return m.workspace.branch ?? "worktree";
 		case "shared":
 			return "shared checkout";
+		case "folder":
+			return "own subfolder";
 		case "readonly":
 			return `${m.workspace.branch ?? "main"} · read-only`;
 		default:
@@ -52,7 +57,10 @@ export function planLines(
 		return [
 			clip(
 				title +
-					t.fg("muted", ` · ${fullModelId(plan.model)} · ${worktrees ? `${worktrees} worktrees` : "shared checkout"}`) +
+					t.fg(
+						"muted",
+						` · ${fullModelId(plan.model)} · ${worktrees ? `${worktrees} worktrees` : plan.noGit ? "own subfolders, no git" : "shared checkout"}`,
+					) +
 					t.fg("dim", " (ctrl+o to expand)"),
 				width,
 			),
@@ -72,11 +80,13 @@ export function planLines(
 	);
 	const shared = plan.members.some((x) => x.workspace.kind === "shared");
 	lines.push(
-		label("workspace") +
-			(shared ? "one shared checkout for all workers" : "git worktree per editing worker") +
-			t.fg("muted", ` · verifier reads main · board ${plan.boardPath}`),
+		plan.noGit
+			? label("workspace") + t.fg("warning", NO_GIT_NOTICE) + t.fg("muted", ` · board ${plan.boardPath}`)
+			: label("workspace") +
+					(shared ? "one shared checkout for all workers" : "git worktree per editing worker") +
+					t.fg("muted", ` · verifier reads main · board ${plan.boardPath}`),
 	);
-	lines.push(label("merge") + mergeLabel(policy));
+	if (!plan.noGit) lines.push(label("merge") + mergeLabel(policy));
 	const cap = policy.budgetUsd ? ` · stops at ${usd(policy.budgetUsd)}` : "";
 	if (plan.estimatedCostUsd !== undefined) {
 		lines.push(
@@ -115,7 +125,10 @@ export function startChoices(plan: SwarmPlan): string[] {
 	return [
 		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
-		shared ? "Use a git worktree per editing worker" : "Use one shared checkout instead of worktrees",
+		// Without git there are no worktrees to switch to.
+		...(plan.noGit
+			? []
+			: [shared ? "Use a git worktree per editing worker" : "Use one shared checkout instead of worktrees"]),
 		"Cancel",
 	];
 }

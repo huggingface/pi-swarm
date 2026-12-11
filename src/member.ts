@@ -1,7 +1,10 @@
 // The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
 // It gives the member three board tools, all served by the controller over a Unix socket:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BoardClient } from "./board/socket.ts";
@@ -14,6 +17,8 @@ export const ENV = {
 	member: "PI_SWARM_MEMBER",
 	/** JSON file of SWARM.md tool texts, written by the controller. */
 	tools: "PI_SWARM_TOOLS",
+	/** The member's private scratch folder, the one place besides its workspace it may write. */
+	scratch: "PI_SWARM_SCRATCH",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -47,12 +52,85 @@ export const formatPage = (page: BoardPage): string =>
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
 
+const inside = (dir: string, abs: string) => {
+	const rel = relative(dir, abs);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * The absolute path Pi's write and edit tools act on (their resolveToCwd, which the package does
+ * not export): Unicode spaces become plain ones, a leading @ is dropped, ~ is the home folder, and
+ * file:// URLs are paths.
+ */
+export function toolPath(path: string, cwd: string): string {
+	let p = path.replace(UNICODE_SPACES, " ");
+	if (p.startsWith("@")) p = p.slice(1);
+	if (p === "~") p = homedir();
+	else if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
+	else if (/^file:\/\//.test(p)) p = fileURLToPath(p);
+	return resolve(cwd, p);
+}
+
+/**
+ * Where a write to `abs` lands on disk: the real path of its deepest existing ancestor, with the
+ * rest appended. Undefined when the path or an ancestor is a dangling symbolic link, whose target
+ * the write would create wherever it points.
+ */
+export function landsAt(abs: string): string | undefined {
+	const rest: string[] = [];
+	let cur = abs;
+	for (;;) {
+		try {
+			return join(realpathSync(cur), ...rest.reverse());
+		} catch {
+			if (lstatSync(cur, { throwIfNoEntry: false })) return undefined;
+			const up = dirname(cur);
+			if (up === cur) return undefined;
+			rest.push(basename(cur));
+			cur = up;
+		}
+	}
+}
+
+/**
+ * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
+ * change files only in their own workspace (cwd: a worktree, its own folder, or the checkout a
+ * shared member works in) and in its private scratch folder. The check follows Pi's own path
+ * rules and symbolic links, so a link inside the workspace cannot point a write elsewhere, and
+ * refuses files with other hard links, which an in-place write would change too. A brief that
+ * names an absolute path into the user's checkout would otherwise send a worker's writes there.
+ *
+ * Best-effort: this stops accidental writes outside a member's folder through write and edit.
+ * bash is not confined, and a path changed between this check and the write is not caught. It
+ * is a guardrail against model mistakes, not a sandbox.
+ */
+export function outsideWorkspace(path: string, cwd: string, scratch?: string): string | undefined {
+	const target = landsAt(toolPath(path, cwd));
+	const roots = [cwd, ...(scratch ? [scratch] : [])].map((r) => landsAt(r) ?? r);
+	if (target && roots.some((r) => inside(r, target))) {
+		const st = lstatSync(target, { throwIfNoEntry: false });
+		if (st?.isFile() && st.nlink > 1)
+			return `${path} has other hard links, so writing it would change files outside your workspace too. Write a new file instead.`;
+		return undefined;
+	}
+	const where = scratch ? `your workspace (${cwd}) or your scratch folder (${scratch})` : `your workspace (${cwd})`;
+	return `${path} is outside ${where}${target ? "" : ", or goes through a broken symbolic link"}. Write only there, and name files by their path relative to your workspace.`;
+}
+
 export default function memberExtension(pi: ExtensionAPI): void {
 	const socket = process.env[ENV.socket];
 	const member = process.env[ENV.member];
 	if (!socket || !member) return;
 	const board = new BoardClient(socket, member);
 	pi.on("session_shutdown", () => board.close());
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "write" && event.toolName !== "edit") return;
+		const path = (event.input as { path?: unknown }).path;
+		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), process.env[ENV.scratch]) : undefined;
+		return why ? { block: true, reason: why } : undefined;
+	});
 	const tools = readTools();
 	const texts = (name: BoardTool, base: ToolText) => {
 		const t = toolText(tools, name, base);

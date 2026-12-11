@@ -158,7 +158,6 @@ describe("quickstart", () => {
 	it("runs the swarm from the user's own repository, with no setup commands", () => {
 		const step4 = quickstart.slice(quickstart.indexOf("## 4. "), quickstart.indexOf("## More detail"));
 		expect(shBlocks(step4)).toEqual([`pi --provider llamacpp --model ${MAC}\n`]);
-		expect(step4).toContain("inside a git repository with at least one commit");
 	});
 
 	it("its models.json passes Pi's schema and matches docs/llama-cpp.models.json", async () => {

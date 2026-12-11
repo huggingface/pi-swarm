@@ -20,6 +20,14 @@ export async function repoRoot(cwd: string): Promise<string | undefined> {
 	}
 }
 
+/** Whether the repository has a commit to branch from (an unborn branch has none). */
+export async function hasCommit(root: string): Promise<boolean> {
+	return git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").then(
+		() => true,
+		() => false,
+	);
+}
+
 export interface Worktree {
 	member: string;
 	branch: string;

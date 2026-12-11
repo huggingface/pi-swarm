@@ -28,11 +28,13 @@ llama-server -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mm
   --host 127.0.0.1 --port 8080
 ```
 
-Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with the `llamacpp` provider shown in the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi), or add that entry under `providers` if the file exists. Then, in any git repository with at least one commit, start Pi on the model and ask for a team:
+Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with the `llamacpp` provider shown in the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi), or add that entry under `providers` if the file exists. Then start Pi on the model in your project folder and ask for a team:
 
 ```sh
 pi --provider llamacpp --model qwen3.5-9b
 ```
+
+In a git repository with at least one commit, each member works in its own git worktree and lands commits on a team branch; anywhere else, each member works in a subfolder of its own, and the subfolders are copied into `swarm-output/<run>/` when the run ends. Members' write and edit calls are kept to their own folder as a guardrail against mistakes; it is not a sandbox, and bash can write anywhere.
 
 ```text
 /swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
@@ -90,11 +92,11 @@ Members' prompts, wake messages, the run's keep-going, time-warning and final me
 1. `/swarm <goal>` sends a planning prompt. The model calls `swarm_plan` with workers and a verifier; you approve the card.
 2. Start creates the run's shared branch (`swarm/<run-id>/main`), a git worktree and branch (`swarm/<run-id>/<member>`, from the current HEAD) per editing worker, and a detached scratch checkout for the verifier, which gets no file-editing tools. Members land work on the shared branch with `git push . HEAD:swarm/<run-id>/main`. It spawns `pi --mode rpc` children on the session's model and posts each brief to the board. Your session is `@coordinator`.
 3. Members coordinate with three tools: `post_message`, `read_board`, and `swarm_wait`, which parks a member as its final call. Parked members make no model calls. An `@mention` of a roster member queues one wake; mentions inside code and unknown names wake nobody. At most `maxActiveTurns` turns run at once, your session's included.
-4. Posts that mention `@coordinator` arrive in your session as messages. They start a turn only when the turn limit and budget allow, and join a turn already running otherwise. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
+4. Posts that mention `@coordinator` arrive in your session as messages. They start a turn only when the turn limit and budget allow. Posts that arrive during a turn wait until it ends and a new turn is admitted, and are dropped if that turn finished the run. While a swarm runs, your session can also `post_message`, `read_board` and `swarm_finish`.
 5. The rule-based monitor checks every 30 s, retries missed wakes and alerts once per blocker (silent member others wait on, repeated failing tool call, mention left unread, nobody runnable). Triage can deliver unread posts, nudge, compact, or replace the member from its brief.
-6. `swarm_finish` or `/swarm stop` ends the run. Clean worktrees are removed, and dirty ones and all branches are kept.
+6. `swarm_finish` or `/swarm stop` ends the run. `swarm_finish` is refused until members have landed work and the verifier has signed off on the latest of it, unless it names a blocker. Clean worktrees are removed, and dirty ones and all branches are kept. In subfolder mode, the members' folders are copied into `swarm-output/<run>/<member>/`, never overwriting a file that is already there.
 
-Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees and `results.json` (outcome, wall time, per-member tokens in Pi's categories (input, cache reads, cache writes, output; the coordinator's from its session, compaction included), cost, wakes, posts, reads, tool errors, silent members, stalls, the shared branch's commit, the SWARM.md files used, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
+Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, `members.json`, member sessions, worktrees (or members' `folders/`), each member's `scratch/` folder (the only place outside its workspace it may write, and its `TMPDIR`) and `results.json` (outcome, wall time, per-member tokens in Pi's categories (input, cache reads, cache writes, output; the coordinator's from its session, compaction included), cost, wakes, posts, reads, tool errors, silent members, stalls, the shared branch's commit, the SWARM.md files used, commit and policy). Only the controller writes the board. Members reach it through a Unix socket in a private temp directory.
 
 ## Screens
 
