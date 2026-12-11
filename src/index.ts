@@ -2,7 +2,7 @@
 // `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
 // controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
@@ -91,17 +91,60 @@ export type SwarmFactory = (
 	>,
 ) => LiveSwarm;
 
-/** How to launch Pi for members: the running Pi's own runtime and CLI script. */
-export function piCommand(): { command: string; args: string[] } {
-	const override = process.env.PI_SWARM_PI;
-	if (override)
-		return /\.(c|m)?js$/.test(override)
-			? { command: process.execPath, args: [override] }
-			: { command: override, args: [] };
-	const script = process.argv[1] ?? "";
-	return /\.(c|m)?js$/.test(script)
-		? { command: process.execPath, args: [script] }
-		: { command: process.execPath, args: [] };
+export type PiLaunch = { command: string; args: string[] };
+
+const JS_SCRIPT = /\.(c|m)?js$/;
+
+/** True when `file` starts with a shebang that runs Node (`#!/usr/bin/env node`, `#!/opt/bin/node`). */
+function hasNodeShebang(file: string): boolean {
+	let fd: number | undefined;
+	try {
+		fd = openSync(file, "r");
+		const head = Buffer.alloc(256);
+		const n = readSync(fd, head, 0, head.length, 0);
+		const line = head.subarray(0, n).toString("utf8").split("\n", 1)[0] ?? "";
+		return /^#!.*\bnode(\s|$)/.test(line);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/**
+ * How to run the Pi script at `path` with this runtime. Symlinks are resolved first: a global npm
+ * install runs Pi through `bin/pi -> .../dist/bundle/cli.js`, so the path Pi sees in argv[1] has no
+ * `.js`. A Node script (by extension or shebang) runs under `execPath`; any other existing file is
+ * executed directly (a wrapper script); undefined when `path` does not exist.
+ */
+export function scriptLaunch(path: string, execPath = process.execPath): PiLaunch | undefined {
+	let real: string;
+	try {
+		real = realpathSync(path);
+		if (!statSync(real).isFile()) return undefined;
+	} catch {
+		return undefined;
+	}
+	if (JS_SCRIPT.test(real) || hasNodeShebang(real)) return { command: execPath, args: [real] };
+	return { command: path, args: [] };
+}
+
+/**
+ * How to launch Pi for members: `PI_SWARM_PI` when set, else the running Pi's own CLI script
+ * (`argv[1]`) under its own runtime. With neither, the runtime itself is Pi (a compiled binary).
+ */
+export function piCommand(
+	env: NodeJS.ProcessEnv = process.env,
+	argv: readonly string[] = process.argv,
+	execPath = process.execPath,
+): PiLaunch {
+	const argv1 = argv[1];
+	const override = env.PI_SWARM_PI;
+	if (override) {
+		if (JS_SCRIPT.test(override)) return { command: execPath, args: [override] };
+		return scriptLaunch(override, execPath) ?? { command: override, args: [] };
+	}
+	return (argv1 && scriptLaunch(argv1, execPath)) || { command: execPath, args: [] };
 }
 
 export const defaultFactory: SwarmFactory = (opts) => {
