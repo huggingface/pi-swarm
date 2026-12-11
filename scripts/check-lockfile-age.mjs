@@ -16,6 +16,10 @@ const { values } = parseArgs({
 	},
 });
 const days = Number(values.days);
+if (!/^\d+(\.\d+)?$/.test(values.days) || !Number.isFinite(days)) {
+	console.error(`error: --days must be a non-negative number, got ${JSON.stringify(values.days)}`);
+	process.exit(2);
+}
 const registry = (process.env.NPM_REGISTRY ?? "https://registry.npmjs.org").replace(/\/$/, "");
 const lock = JSON.parse(readFileSync(values.lockfile, "utf8"));
 

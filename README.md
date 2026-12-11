@@ -10,7 +10,7 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
-Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`).
+Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`). Behind an npm mirror that refuses recently published versions (`E451 … too new`), install with a cutoff date instead: `npm i -g --before=2026-12-06 @earendil-works/pi-coding-agent@1.8.0`.
 
 ```bash
 git clone https://github.com/huggingface/pi-swarm.git
