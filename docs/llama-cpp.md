@@ -139,7 +139,7 @@ Expect `{"status":"ok"}` (or `503 Loading model` while the weights load), then `
 
 ### Point Pi at the server
 
-The quickstart's `models.json` has Nanbeige only. To use the other models too, open `~/.pi/agent/models.json` and add the entries you want from the `models` list in [llama-cpp.models.json](llama-cpp.models.json) to your `llamacpp` provider's `models`. `pi --list-models llamacpp` then lists them.
+The quickstart's `models.json` has Nanbeige and Qwen3.5-9B. To use the other models too, open `~/.pi/agent/models.json` and add the entries you want from the `models` list in [llama-cpp.models.json](llama-cpp.models.json) to your `llamacpp` provider's `models`. `pi --list-models llamacpp` then lists them.
 
 ### Run a swarm
 

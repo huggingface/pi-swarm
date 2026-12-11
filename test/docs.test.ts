@@ -110,6 +110,13 @@ describe("llama.cpp docs", () => {
 		expect(new Set(mac()).size).toBe(1);
 	});
 
+	it("every page that serves a model uses the same command for it", () => {
+		const byAlias = new Map<string, Set<string>>();
+		for (const c of commands)
+			byAlias.set(flag(c, "--alias") ?? "", (byAlias.get(flag(c, "--alias") ?? "") ?? new Set()).add(c));
+		for (const [alias, cmds] of byAlias) expect(cmds.size, alias).toBe(1);
+	});
+
 	it("docs/smoke-plan.json builds, fits the Mac command's slots and maxActiveTurns, and mentions only its roster", () => {
 		const raw = JSON.parse(read("docs/smoke-plan.json")) as PlanInput;
 		const model = provider.models.find((m: { id: string }) => m.id === MAC);
@@ -161,7 +168,9 @@ describe("quickstart", () => {
 		const { models, ...rest } = snippet.providers.llamacpp;
 		const { models: repoModels, ...repoRest } = provider;
 		expect(rest).toEqual(repoRest);
-		expect(models.map((m: { id: string }) => m.id)).toEqual([MAC]);
+		expect(models.map((m: { id: string }) => m.id)).toEqual([MAC, "qwen3.5-9b"]);
+		const served = all(/--alias (\S+)/g, shBlocks(quickstart).join("\n"));
+		expect(served).toEqual(models.map((m: { id: string }) => m.id));
 		for (const m of models) {
 			const repo = repoModels.find((r: { id: string }) => r.id === m.id);
 			for (const [k, v] of Object.entries(m)) expect(repo[k], `${m.id}.${k}`).toEqual(v);
