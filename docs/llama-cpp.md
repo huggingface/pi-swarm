@@ -28,6 +28,8 @@ Pi's built-in `llama.cpp` provider (`/login llama.cpp`, the `llama serve` router
 
 ## Local: llama.cpp on a 32 GB Mac
 
+To follow it step by step, from installing Node to a finished smoke run, use the [Mac quickstart](quickstart-llama-cpp-mac.md). This section explains the choices behind it.
+
 This setup is for watching a small team coordinate on the board, not for the best possible code. It optimises for reliable tool calls and instruction following within the memory of a 32 GB Apple-silicon Mac.
 
 ### Model choice

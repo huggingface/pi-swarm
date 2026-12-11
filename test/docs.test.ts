@@ -1,5 +1,5 @@
-// Keeps the llama.cpp docs, their models.json and the smoke plan in step, so the copy-paste setup cannot drift.
-import { mkdtempSync, readFileSync } from "node:fs";
+// Keeps the llama.cpp docs, the Mac quickstart, their models.json and the smoke plan in step, so the copy-paste setup cannot drift.
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -8,14 +8,18 @@ import { buildPlan, hostedModelFrom, type PlanInput } from "../src/plan.ts";
 
 const root = join(import.meta.dirname, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
-const doc = read("docs/llama-cpp.md");
+const quickstart = read("docs/quickstart-llama-cpp-mac.md");
+/** Both llama.cpp pages: every check below holds for each command and config in either. */
+const doc = `${read("docs/llama-cpp.md")}\n${quickstart}`;
 const modelsPath = join(root, "docs/llama-cpp.models.json");
 const provider = JSON.parse(read("docs/llama-cpp.models.json")).providers.llamacpp;
 
-/** Each `llama-server` command in a shell block, with its continuation lines joined. */
+/** Each `llama-server` command in a shell block that serves a model, with its continuation lines joined. */
 const commands = [...doc.matchAll(/```sh\n([\s\S]*?)```/g)]
 	.map((m) => (m[1] ?? "").replace(/\\\n\s*/g, " "))
-	.flatMap((block) => block.split("\n").filter((l) => l.trimStart().startsWith("llama-server ")));
+	.flatMap((block) =>
+		block.split("\n").filter((l) => l.trimStart().startsWith("llama-server ") && l.includes(" -hf ")),
+	);
 const flag = (cmd: string, ...names: string[]) => {
 	for (const n of names) {
 		const m = cmd.match(new RegExp(`(?:^|\\s)${n}\\s+(\\S+)`));
@@ -88,5 +92,70 @@ describe("llama.cpp docs", () => {
 		for (const m of raw.members) {
 			for (const [, who] of m.brief.matchAll(/@([a-z0-9-]+)/g)) expect(ids, `${m.id} mentions @${who}`).toContain(who);
 		}
+	});
+});
+
+/** GitHub's heading anchor: lower case, punctuation dropped, spaces to hyphens. */
+const slug = (heading: string) =>
+	heading
+		.trim()
+		.toLowerCase()
+		.replace(/[^\p{L}\p{N}\s-]/gu, "")
+		.replace(/\s/g, "-");
+const anchors = (md: string) => [...md.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1] ?? ""));
+const all = (re: RegExp, text = quickstart) => [...text.matchAll(re)].map((m) => m[1] ?? "");
+
+describe("Mac quickstart", () => {
+	it("serves the same llama-server command as llama-cpp.md", () => {
+		const mac = commands.filter((c) => flag(c, "--alias") === "qwen3.5-9b").map((c) => c.trim().replace(/\s+/g, " "));
+		expect(mac.length).toBe(2);
+		expect(mac[1]).toBe(mac[0]);
+	});
+
+	it("installs the Pi version, cutoff and Node floor the repo pins", () => {
+		const pkg = JSON.parse(read("package.json"));
+		const readme = read("README.md");
+		const pi = pkg.devDependencies["@earendil-works/pi-coding-agent"];
+		expect(all(/pi-coding-agent@(\d[\d.]*\d)/g)).toEqual([pi]);
+		expect(all(/pi-coding-agent@(\d[\d.]*\d)/g, readme)).toEqual([pi]);
+		expect(all(/pi --version\s+# (\S+)/g)).toEqual([pi]);
+		const dates = (text: string) => [...new Set(all(/--before=(\d{4}-\d{2}-\d{2})/g, text))];
+		expect(dates(quickstart)).toHaveLength(1);
+		expect(dates(quickstart)).toEqual(dates(readme));
+		expect(all(/node -v\s+# v(\S+) or later/g)).toEqual([pkg.engines.node.replace(/^>=/, "")]);
+	});
+
+	it("every repo path it copies and every link and anchor it uses exist", () => {
+		const paths = all(/~\/pi-swarm\/([\w./-]+)/g).map((p) => p.replace(/[.]$/, ""));
+		expect(paths).toEqual(expect.arrayContaining(["docs/llama-cpp.models.json", "docs/smoke-plan.json"]));
+		for (const p of paths) expect(existsSync(join(root, p)), p).toBe(true);
+		for (const [, file, anchor] of quickstart.matchAll(/\]\(([\w.-]*\.md)?(?:#([\w-]+))?\)/g)) {
+			const target = file ? read(join("docs", file)) : quickstart;
+			if (anchor) expect(anchors(target), `${file ?? ""}#${anchor}`).toContain(anchor);
+		}
+		expect(read("README.md")).toContain("](docs/quickstart-llama-cpp-mac.md)");
+	});
+
+	it("checks the server on the provider's port with the served model id", () => {
+		const port = new URL(provider.baseUrl).port;
+		const ports = all(/(?:localhost|127\.0\.0\.1):(\d+)/g);
+		expect(ports.length).toBeGreaterThanOrEqual(4);
+		for (const p of ports) expect(p).toBe(port);
+		const ids = provider.models.map((m: { id: string }) => m.id);
+		for (const id of [...all(/"model": "([^"]+)"/g), ...all(/jq -r '\.data\[\]\.id'\s+# (\S+)/g)])
+			expect(ids).toContain(id);
+	});
+
+	it("starts /swarm plan on the plan file the project setup copies in", () => {
+		const [dest] = all(/cp ~\/pi-swarm\/docs\/smoke-plan\.json (\S+)/g);
+		const [planArg] = all(/\/swarm plan (\S+)/g);
+		expect(dest).toBe(".pi/");
+		expect(planArg).toBe(`${dest}smoke-plan.json`);
+	});
+
+	it("teardown removes the served model's cache directory", () => {
+		const mac = commands.find((c) => flag(c, "--alias") === "qwen3.5-9b") ?? "";
+		const [org, repo] = (flag(mac, "-hf") ?? "").replace(/:.*$/, "").split("/");
+		expect(quickstart).toContain(`rm -rf ~/.cache/huggingface/hub/models--${org}--${repo}`);
 	});
 });

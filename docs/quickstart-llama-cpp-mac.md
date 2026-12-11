@@ -28,7 +28,7 @@ pi --version                   # 1.8.0
 
 ```sh
 git clone https://github.com/huggingface/pi-swarm.git ~/pi-swarm
-cd ~/pi-swarm && npm install
+cd ~/pi-swarm && npm ci
 pi install ~/pi-swarm
 pi list                        # shows ~/pi-swarm under "User packages"
 ```
@@ -48,9 +48,9 @@ The first run downloads 9.5 GB into `~/.cache/huggingface/hub`: about 13 minutes
 ## 5. Check the server (T2)
 
 ```sh
-curl -s localhost:8080/health          # {"status":"ok"}
-curl -s localhost:8080/v1/models | jq -r '.data[].id'   # qwen3.5-9b
-curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+curl -s 127.0.0.1:8080/health          # {"status":"ok"}
+curl -s 127.0.0.1:8080/v1/models | jq -r '.data[].id'   # qwen3.5-9b
+curl -s 127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "qwen3.5-9b",
   "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
   "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather for a city",
@@ -85,11 +85,8 @@ The smoke plan creates its own files, so the repository only needs a first commi
 ## 8. Run the smoke swarm (T2)
 
 ```sh
-export PI_SWARM_PI="$(realpath "$(which pi)")"   # temporary, see below
 cd ~/swarm-smoke && pi --provider llamacpp --model qwen3.5-9b
 ```
-
-`PI_SWARM_PI` is a temporary workaround: without it, members started from a global npm install of Pi exit with `node: bad option: --mode`.
 
 In Pi:
 
@@ -111,16 +108,31 @@ Pi proposes members and briefs; review them, edit a brief if needed, and Start. 
 
 ## Troubleshooting
 
-| Symptom | Fix |
-| ------- | --- |
-| `npm ERR! code E451` … `too new` | Your registry refuses recent releases. Keep `--before=2026-12-06` and the exact version from step 2. In the repo, `npm install` uses the pinned lockfile and needs no flag. |
-| `npm warn EBADENGINE` or a syntax error from Pi | Node is older than 22.19. Redo step 1, open a new terminal and check `node -v` and `which pi`. Global packages belong to one Node version, so reinstall Pi after switching. |
-| `couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8080` | Something else holds the port: `lsof -nP -iTCP:8080 -sTCP:LISTEN`. Stop it, or use another port in both `--port` and `baseUrl` in `~/.pi/agent/models.json`. Keep `--port 8080` explicit: `llama-server` now defaults to 9931. |
-| Step 5 answers in prose, or the server says `tools param requires --jinja flag` | Tool calls are not being parsed. Start the server with `--jinja` exactly as in step 4, and don't pass `--chat-template`. In Pi this shows up as members printing tool calls as text and never posting. |
-| `llama-server` fails to allocate, or macOS swaps | Use fewer or shorter slots, such as `-c 196608 -np 3` (three members, ~14.7 GB), and set `maxActiveTurns` to match. Or raise the GPU limit until reboot with `sudo sysctl iogpu.wired_limit_mb=24576` 🍎, leaving at least 8 GB for macOS. |
-| The first reply takes a minute | Each member's first turn processes Pi's system prompt and tools (several thousand tokens) from scratch, four at once on one GPU. Later turns reuse the cached prefix and start fast. |
-| A member shows `waiting` and nothing moves | It is parked until someone `@mention`s it. Open the board (`alt+s`), check who it waits on, and press `n` to nudge it or run `/swarm triage`. A 9B model sometimes forgets to post its SHA; tell the coordinator in Pi to ask for it. |
-| Members exit with `node: bad option: --mode` | Export `PI_SWARM_PI` as in step 8. |
+**`npm error code E451` … too new.** Your registry refuses releases younger than a few days. Install Pi exactly as in step 2, with the pinned version and `--before`. `npm ci` in the repo needs no flag: the lockfile only pins older versions.
+
+**`npm warn EBADENGINE`, then `SyntaxError: … enableCompileCache` from `pi`.** Node is older than 22.19. Global packages belong to one Node version, so after switching, reinstall Pi and check which one runs:
+
+```sh
+node -v && which pi && pi --version
+```
+
+**`couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8080`.** Something else holds the port. Stop it, or serve on another port and change `baseUrl` in `~/.pi/agent/models.json` to match. Keep `--port` explicit: `llama-server` now defaults to 9931, not 8080.
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN
+```
+
+**Step 5 answers in prose, or says `tools param requires --jinja flag`.** The server is not parsing tool calls. Start it exactly as in step 4, with `--jinja` and no `--chat-template`. In Pi the same fault shows as members printing tool calls as text and never posting.
+
+**`llama-server` fails to allocate memory, or macOS starts swapping.** 🍎 Serve fewer slots with `-c 196608 -np 3` (about 14.7 GB in all) and set `maxActiveTurns` to 3; one member then waits for a free slot. Or raise the GPU's share of memory until the next reboot, leaving at least 8 GB for macOS and the Pi processes:
+
+```sh
+sudo sysctl iogpu.wired_limit_mb=24576   # 0 restores the default
+```
+
+**The first replies take a minute or more.** Each member's first turn reads Pi's system prompt and tools, about 3,000 tokens, with four members sharing one GPU. Later turns reuse the cached prefix and start quickly. `llama-server`'s log in T1 shows `prompt processing … progress` while it works.
+
+**A member is `waiting` and nothing moves, or the tray shows `⚠ stalled`.** A waiting member is parked until someone `@mention`s it. Open the board with `alt+s` to see who it waits on, then press `n` to nudge it, or open triage with `alt+t` (`/swarm triage`) to deliver unread posts, compact or replace it. You can also tell the coordinator in Pi what to ask for.
 
 ## Teardown
 
