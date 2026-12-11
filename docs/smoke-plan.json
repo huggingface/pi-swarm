@@ -1,0 +1,21 @@
+{
+	"id": "smoke",
+	"goal": "Add sum.mjs, exporting sum(a, b), and sum.test.mjs, its node:test tests, so that `node --test` passes",
+	"members": [
+		{
+			"id": "impl",
+			"role": "worker",
+			"brief": "Own sum.mjs only. Write `export function sum(a, b) { return a + b; }`, commit it, land it on the team branch and post the commit SHA to @tests and @verifier."
+		},
+		{
+			"id": "tests",
+			"role": "worker",
+			"brief": "Own sum.test.mjs only. Using node:test and node:assert, test that sum(2, 3) is 5 and sum(-1, 1) is 0, importing { sum } from './sum.mjs'. Commit it, land it on the team branch and post the commit SHA to @verifier."
+		},
+		{
+			"id": "verifier",
+			"role": "verifier",
+			"brief": "Once both @impl and @tests have posted a commit, check out the team branch, run `node --test`, and post the result and the commit you ran it on to @coordinator."
+		}
+	]
+}
