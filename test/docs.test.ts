@@ -18,8 +18,8 @@ const doc = PAGES.map((p) => page[p]).join("\n");
 const pkg = JSON.parse(read("package.json"));
 const modelsPath = join(root, "docs/llama-cpp.models.json");
 const provider = JSON.parse(read("docs/llama-cpp.models.json")).providers.llamacpp;
-/** The model the quickstart, the README and the Mac section serve. */
-const MAC = "nanbeige4.3-3b";
+/** The one model the README, the quickstart and the guide serve. */
+const MAC = "qwen3.5-9b";
 /** How the docs install the extension, from package.json's repository: git:github.com/<owner>/<repo>. */
 const SOURCE = `git:${String(pkg.repository.url)
 	.replace(/^git\+https:\/\//, "")
@@ -70,7 +70,7 @@ describe("llama.cpp docs", () => {
 		const ids = all(/--model ([^\s`]+)/g)
 			.map((id) => id.replace(/[.,]+$/, ""))
 			.filter((id) => !id.includes("/"));
-		expect(ids).toEqual(expect.arrayContaining([MAC, "qwen3.5-9b", "qwen3.8-27b"]));
+		expect(new Set(ids)).toEqual(new Set([MAC]));
 		for (const id of new Set(ids)) {
 			const model = reg.find("llamacpp", id);
 			expect(model, id).toBeDefined();
@@ -78,15 +78,20 @@ describe("llama.cpp docs", () => {
 		}
 	});
 
+	it("names one model: models.json defines only it, and no page recommends another", () => {
+		expect(provider.models.map((m: { id: string }) => m.id)).toEqual([MAC]);
+		for (const p of PAGES) expect(page[p], p).not.toMatch(/nanbeige|qwen3\.8|lfm|gemma|\b27b\b/i);
+	});
+
 	it("each --alias names a model in models.json", () => {
 		const aliases = all(/--alias (\S+)/g).map((a) => a.replace(/`$/, ""));
-		expect(aliases.length).toBeGreaterThanOrEqual(3);
+		expect(new Set(aliases)).toEqual(new Set([MAC]));
 		const ids = provider.models.map((m: { id: string }) => m.id);
 		for (const a of aliases) expect(ids).toContain(a);
 	});
 
 	it("each llama-server command matches its model's contextWindow and the provider's port", () => {
-		expect(commands.length).toBeGreaterThanOrEqual(4);
+		expect(commands.length).toBeGreaterThanOrEqual(3);
 		for (const cmd of commands) {
 			const model = provider.models.find((m: { id: string }) => m.id === flag(cmd, "--alias"));
 			expect(model, cmd).toBeDefined();
@@ -98,7 +103,7 @@ describe("llama.cpp docs", () => {
 		}
 	});
 
-	it("the README, the quickstart and the guide serve the same Nanbeige command", () => {
+	it("the README, the quickstart and the guide serve the same Qwen3.5-9B command", () => {
 		expect(mac().length).toBe(PAGES.length);
 		for (const p of PAGES)
 			expect(
@@ -167,7 +172,7 @@ describe("quickstart", () => {
 		const { models, ...rest } = snippet.providers.llamacpp;
 		const { models: repoModels, ...repoRest } = provider;
 		expect(rest).toEqual(repoRest);
-		expect(models.map((m: { id: string }) => m.id)).toEqual([MAC, "qwen3.5-9b"]);
+		expect(models.map((m: { id: string }) => m.id)).toEqual([MAC]);
 		const served = all(/--alias (\S+)/g, shBlocks(quickstart).join("\n"));
 		expect(served).toEqual(models.map((m: { id: string }) => m.id));
 		for (const m of models) {

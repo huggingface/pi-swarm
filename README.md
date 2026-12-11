@@ -1,10 +1,10 @@
 # pi-swarm
 
-A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task across a coordinator, workers and a verifier who hand off work on a local board. Pi proposes the roles and briefs, you approve before anything starts, and you stay in your normal Pi conversation while the swarm runs. Every member runs on your session's model: a hosted `Qwen/Qwen3.8-27B` pinned to one HF Inference Provider, or a local model served by llama.cpp.
+A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task across a coordinator, workers and a verifier who hand off work on a local board. Pi proposes the roles and briefs, you approve before anything starts, and you stay in your normal Pi conversation while the swarm runs. Every member runs on your session's model, such as Qwen3.5-9B served locally by llama.cpp.
 
 The design is in [docs/PLAN.md](docs/PLAN.md).
 
-> **Status: M1 hosted swarm.** `/swarm <goal>` plans with your session's model, and Start spawns one Pi child per worker and verifier on the same model and provider pin. The Qwen3.8-27B provider campaign is next.
+> **Status: M1 hosted swarm.** `/swarm <goal>` plans with your session's model, and Start spawns one Pi child per worker and verifier on the same model and provider pin. The hosted provider campaign is next.
 
 ![The running tray above the editor](docs/screens/7b-running.png)
 
@@ -20,19 +20,18 @@ To try it for one session without installing, start Pi with `pi -e git:github.co
 
 ## Try it on a local model
 
-With a recent [llama.cpp](https://github.com/ggml-org/llama.cpp), serve Nanbeige4.3-3B:
+With a recent [llama.cpp](https://github.com/ggml-org/llama.cpp), serve Qwen3.5-9B:
 
 ```sh
-llama-server -hf Nanbeige/Nanbeige4.3-3B-GGUF:Q8_0 --alias nanbeige4.3-3b --jinja \
-  -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 131072 -np 4 \
-  --temp 0.6 --top-p 0.95 --top-k 20 \
+llama-server -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mmproj \
+  -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 262144 -np 4 --ctx-checkpoints 4 \
   --host 127.0.0.1 --port 8080
 ```
 
 Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with the `llamacpp` provider shown in the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi), or add that entry under `providers` if the file exists. Then start Pi on the model in your project folder and ask for a team:
 
 ```sh
-pi --provider llamacpp --model nanbeige4.3-3b
+pi --provider llamacpp --model qwen3.5-9b
 ```
 
 In a git repository with at least one commit, each member works in its own git worktree and lands commits on a team branch; anywhere else, each member works in a subfolder of its own, and the subfolders are copied into `swarm-output/<run>/` when the run ends. Members' write and edit calls are kept to their own folder as a guardrail against mistakes; it is not a sandbox, and bash can write anywhere.
@@ -41,15 +40,11 @@ In a git repository with at least one commit, each member works in its own git w
 /swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
 ```
 
-The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, troubleshooting and teardown.
+The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model, memory, troubleshooting and teardown.
 
-## Hosted Qwen3.8-27B
+## Hosted models
 
-Set `HF_TOKEN` and add the pinned model IDs to `~/.pi/agent/models.json`; [docs/models.example.json](docs/models.example.json) has entries for the `:wafer`, `:cerebras` and `:tenstorrent` pins. Then start Pi on one pin:
-
-```sh
-pi --provider huggingface --model Qwen/Qwen3.8-27B:wafer
-```
+Members use whatever provider and model your Pi session runs, so a hosted provider works the same way: start Pi with its `--provider` and `--model`, then run `/swarm`.
 
 ## Commands
 
