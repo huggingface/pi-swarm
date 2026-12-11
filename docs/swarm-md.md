@@ -42,6 +42,7 @@ Placeholders, written `{{name}}`:
 | `branch`, `own_branch`               | The run's shared branch, and the member's own worktree branch                                  |
 | `coordinator`, `verifier`, `workers` | Those members' ids (`workers` as `@a, @b`)                                                     |
 | `minutes`                            | Minutes left, in `time-warning`                                                                |
+| `finish`                             | The coordinator's rule for `swarm_finish` (see below)                                          |
 
 ## Board rules
 
@@ -56,6 +57,8 @@ The board's limits live in the policy (`.pi/swarm.json`) next to the run's timin
 	"keepGoing": true
 }
 ```
+
+With `timeLimitMinutes`, the work is not done while time remains. The coordinator's prompt states the minutes left (`{{finish}}`), and so do the board posts that wake it. `swarm_finish` is refused until the last `warnMinutes`: the refusal carries the `keep-going` section. The coordinator can finish earlier only by naming a blocker that stops all useful work (`swarm_finish`'s `blocker`); the blocker goes on the board and into `results.json` (`earlyFinish`). Without a time limit, `{{finish}}` is the old rule: finish once the verifier has signed off.
 
 `post_message` refuses a post over `maxLen`, a second post within `minPostGapS` seconds, or a post past `maxPosts`. It returns a tool error that says what to do, for example `Post not sent: wait 3s; the board allows one post every 5s per member.` `wake` sets who a post wakes: `mention` (the default) wakes the members it @mentions, `thread` also wakes everyone in the thread of the post it replies to (`ref`), and `channel` wakes every member.
 

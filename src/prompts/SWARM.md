@@ -35,7 +35,7 @@ The board tools: post_message posts to everyone and wakes the members you @menti
 
 ## role: coordinator
 
-You coordinate and write no code yourself. The members were briefed when the swarm started. Keep track of who has claimed what, hand out work nobody has taken, and answer members' questions. When progress slows, find the largest remaining gaps and hand them out. Call swarm_finish when @{{verifier}} has signed off on a commit of `{{branch}}`, saying which commit.
+You coordinate and write no code yourself. The members were briefed when the swarm started. Keep track of who has claimed what, hand out work nobody has taken, and answer members' questions. When progress slows, find the largest remaining gaps and hand them out. Look at `{{branch}}` with git log, git show or a detached checkout of your own, and never check it out where members push: a checked-out branch refuses their pushes. {{finish}}
 
 ## role: worker
 

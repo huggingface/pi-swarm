@@ -30,7 +30,7 @@ interface Tool {
 // A swarm that only replays fixtures, standing in for the controller.
 function fakeFactory(
 	log: string[],
-	seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {},
+	seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void; leftMs?: number } = {},
 ): SwarmFactory {
 	return (opts) => {
 		seen.opts = opts;
@@ -51,11 +51,18 @@ function fakeFactory(
 				f.stop();
 				return { totals: { ...ZERO_USAGE }, outcome: "stopped" };
 			},
-			finish: async (summary) => {
-				log.push(`finish ${summary}`);
+			// A timed run (seen.leftMs) refuses to finish without a blocker, as the controller does.
+			finish: async (summary, blocker) => {
+				if (seen.leftMs !== undefined && !blocker) return { refused: "swarm_finish refused: keep going" };
+				log.push(`finish ${summary}${blocker ? ` (blocker: ${blocker})` : ""}`);
 				f.stop();
 				return { totals: { ...ZERO_USAGE, costUsd: 0.01 }, outcome: "done" };
 			},
+			timeLeftMs: () => seen.leftMs,
+			finishRule: () =>
+				seen.leftMs === undefined
+					? "Call swarm_finish when @verifier has signed off."
+					: `This run has a time budget: about ${seen.leftMs / 60_000} minutes remain.`,
 			stopMember: async (id) => `Stopped @${id}`,
 			post: (d) => {
 				const e = {
@@ -109,7 +116,7 @@ function fakePi() {
 	const entries: string[] = [];
 	// The coordinator's session entries, as Pi's sessionManager returns them.
 	const session: { type: string; usage?: unknown; message?: unknown }[] = [];
-	const seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void } = {};
+	const seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void; leftMs?: number } = {};
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -234,6 +241,41 @@ describe("extension wiring", () => {
 		await expect(f.swarmPlan()).rejects.toThrow(/already running/);
 		const done = await f.tool("swarm_finish", { summary: "merged" });
 		expect(done.content[0]?.text).toContain("finished (done)");
+	});
+
+	it("a timed swarm tells the coordinator the time left, and swarm_finish needs a blocker to end it early", async () => {
+		const f = fakePi();
+		f.seen.leftMs = 12 * 60_000;
+		const r = await f.swarmPlan();
+		const started = r.content[0]?.text ?? "";
+		// One finish rule, the controller's: no sign-off-only rule beside it.
+		expect(started).toContain("This run has a time budget: about 12 minutes remain.");
+		expect(started).not.toMatch(/swarm_finish once @verifier has signed off/);
+		// Its wakes carry the clock.
+		f.seen.opts!.onCoordinatorMention!(
+			[{ seq: 9, ts: 0, from: "verifier", to: ["coordinator"], kind: "message", text: "@coordinator signed off" }],
+			{ triggerTurn: false },
+		);
+		expect(f.messages.at(-1)?.content).toMatch(/^Board posts for you \(@coordinator\) · about 12 minutes remain:/);
+		// Too early: refused, the swarm keeps running.
+		const refused = await f.tool("swarm_finish", { summary: "all landed" });
+		expect(refused.content[0]?.text).toBe("swarm_finish refused: keep going");
+		expect(f.log.some((l) => l.startsWith("finish"))).toBe(false);
+		// A stated blocker ends it.
+		const done = await f.tool("swarm_finish", { summary: "stopped", blocker: "provider down" });
+		expect(done.content[0]?.text).toContain("finished (done)");
+		expect(f.log).toContain("finish stopped (blocker: provider down)");
+	});
+
+	it("an untimed swarm keeps the sign-off rule and plain wakes", async () => {
+		const f = fakePi();
+		const r = await f.swarmPlan();
+		expect(r.content[0]?.text).toContain("Call swarm_finish when @verifier has signed off.");
+		f.seen.opts!.onCoordinatorMention!(
+			[{ seq: 9, ts: 0, from: "verifier", to: ["coordinator"], kind: "message", text: "@coordinator signed off" }],
+			{ triggerTurn: false },
+		);
+		expect(f.messages.at(-1)?.content).toMatch(/^Board posts for you \(@coordinator\):/);
 	});
 
 	it("coordinator turns are reported to the running swarm", async () => {

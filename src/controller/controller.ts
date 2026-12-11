@@ -43,7 +43,13 @@ export interface ControllerOptions {
 	/** Path to src/member.ts, loaded into every child. */
 	memberExtension: string;
 	env?: NodeJS.ProcessEnv;
+	/** Wall time, for board timestamps and display. */
 	clock?: () => number;
+	/**
+	 * Elapsed time for the time limit, the warning, the final round and the finish window
+	 * (default performance.now): monotonic, so a wall-clock step never moves the deadline.
+	 */
+	monotonic?: () => number;
 	rules?: MonitorRules;
 	monitorIntervalMs?: number;
 	/** Posts that mention the coordinator, to deliver into the user's session. */
@@ -123,6 +129,8 @@ export interface RunResults {
 	posts: number;
 	stalls: { member: MemberId; rules: string[]; at: string; alertSeq: number }[];
 	worktrees: { removed: string[]; kept: { path: string; reason: string }[] };
+	/** Set when a timed run was finished before its time warning, for a blocker. */
+	earlyFinish?: { minutesLeft: number; blocker: string };
 }
 
 /** Pi tools a read-only member never gets: file edits, and codemode, which can call them. */
@@ -168,7 +176,31 @@ export function promptVars(plan: SwarmPlan, m: PlanMember, cwd: string, branch: 
 		workers: ofRole("worker")
 			.map((id) => `@${id}`)
 			.join(", "),
+		finish: finishRule(ofRole("verifier")[0] ?? "coordinator", branch),
 	};
+}
+
+/**
+ * The coordinator's one rule for swarm_finish ({{finish}}). Without a time limit: once the verifier
+ * has signed off. With one, while more than the warning time is left the work is not done, so
+ * swarm_finish is refused unless a stated blocker stops all useful work.
+ */
+export function finishRule(verifier: string, branch: string, timed?: { leftMs: number; warnMinutes: number }): string {
+	const signed = `@${verifier} has signed off on a commit of \`${branch}\`, saying which commit`;
+	if (!timed) return `Call swarm_finish when ${signed}.`;
+	return [
+		`This run has a time budget: about ${minutesOf(timed.leftMs)} minutes remain.`,
+		"While time remains the work is not done: keep improving the weakest results.",
+		`Call swarm_finish only in the last ${timed.warnMinutes} minutes, when ${signed}; earlier calls are refused.`,
+		"Only if a real blocker stops all useful work, call it earlier with blocker set to the reason, which goes on the board.",
+	].join(" ");
+}
+
+const minutesOf = (ms: number) => Math.max(0, Math.round(ms / 60_000));
+
+/** What swarm_finish returns when it is too early to finish. */
+export interface FinishRefusal {
+	refused: string;
 }
 
 /** A member's appended system prompt, from the SWARM.md team, board and role sections. */
@@ -204,6 +236,7 @@ export class SwarmController implements SwarmSource {
 	private commit: string | undefined;
 	private root = "";
 	private clock: () => number;
+	private mono: () => number;
 	private coordinatorUsage: Usage = ZERO;
 	// The coordinator's usage once the run is over: set when it ends with the coordinator idle, or when
 	// the coordinator turn in flight at the end settles. Nothing later is the run's.
@@ -212,6 +245,7 @@ export class SwarmController implements SwarmSource {
 	private coordinatorPosts = 0;
 	private branchHead: string | undefined;
 	private deadline: number | undefined;
+	private earlyFinish: RunResults["earlyFinish"];
 	private warned = false;
 	private ending = false;
 	private endingAt: number | undefined;
@@ -224,6 +258,7 @@ export class SwarmController implements SwarmSource {
 
 	constructor(private opts: ControllerOptions) {
 		this.clock = opts.clock ?? Date.now;
+		this.mono = opts.monotonic ?? (() => performance.now());
 		this.startedAt = this.clock();
 		this.runId = runIdFor(opts.plan, this.startedAt);
 		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
@@ -332,7 +367,7 @@ export class SwarmController implements SwarmSource {
 		this.root = root ?? this.opts.cwd;
 		this.commit = root ? await git(root, "rev-parse", "HEAD").catch(() => undefined) : undefined;
 		if (root && this.commit) await git(root, "branch", this.branch, this.commit);
-		if (this.opts.policy.timeLimitMinutes) this.deadline = this.clock() + this.opts.policy.timeLimitMinutes * 60_000;
+		if (this.opts.policy.timeLimitMinutes) this.deadline = this.mono() + this.opts.policy.timeLimitMinutes * 60_000;
 		// Keep run files (board, sessions, worktrees) out of the user's git status.
 		const ignore = join(this.opts.cwd, ".pi", "swarms", ".gitignore");
 		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
@@ -440,7 +475,11 @@ export class SwarmController implements SwarmSource {
 			"--session-dir",
 			m.sessionDir,
 			"--append-system-prompt",
-			memberPrompt(plan, m.plan, m.cwd, this.prompts, this.branch),
+			// {{finish}} is the run's live rule, timed or not, in every section the controller renders.
+			memberSystemPrompt(this.prompts, m.plan.role, {
+				...promptVars(plan, m.plan, m.cwd, this.branch),
+				finish: this.finishRule(),
+			}),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.workspace.kind === "readonly" ? ["--exclude-tools", READONLY_EXCLUDED.join(",")] : []),
 		];
@@ -613,14 +652,35 @@ export class SwarmController implements SwarmSource {
 			workspace: { kind: "session" as const },
 			brief: "",
 		};
-		return memberPrompt(this.plan, pm, this.root || this.opts.cwd, this.prompts, this.branch);
+		const vars = promptVars(this.plan, pm, this.root || this.opts.cwd, this.branch);
+		return memberSystemPrompt(this.prompts, "coordinator", { ...vars, finish: this.finishRule() });
+	}
+
+	/** Milliseconds left in a timed run; undefined without a time limit or before it starts. */
+	timeLeftMs(): number | undefined {
+		return this.deadline === undefined ? undefined : Math.max(0, this.deadline - this.mono());
+	}
+
+	/** The coordinator's rule for swarm_finish right now, with the time left in a timed run. */
+	finishRule(): string {
+		const verifier = this.plan.members.find((m) => m.role === "verifier")?.id ?? "coordinator";
+		const leftMs = this.timeLeftMs();
+		return finishRule(
+			verifier,
+			this.branch,
+			leftMs === undefined ? undefined : { leftMs, warnMinutes: this.opts.policy.warnMinutes },
+		);
 	}
 
 	/** Vars for a run-wide section (keep-going, time-warning, final), addressed to the coordinator. */
 	private runVars(minutes?: number): Vars {
 		const pm = this.plan.members.find((m) => m.role === "coordinator");
 		const base = pm ? promptVars(this.plan, pm, this.root, this.branch) : { branch: this.branch, goal: this.plan.goal };
-		return { ...base, ...(minutes !== undefined ? { minutes: Math.max(0, Math.round(minutes)) } : {}) };
+		return {
+			...base,
+			finish: this.finishRule(),
+			...(minutes !== undefined ? { minutes: Math.max(0, Math.round(minutes)) } : {}),
+		};
 	}
 
 	/**
@@ -719,7 +779,10 @@ export class SwarmController implements SwarmSource {
 	private wakeMessage(m: Member): string {
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
-		const wake = section(this.prompts, "wake", promptVars(this.plan, m.plan, m.cwd, this.branch));
+		const wake = section(this.prompts, "wake", {
+			...promptVars(this.plan, m.plan, m.cwd, this.branch),
+			finish: this.finishRule(),
+		});
 		return [`New posts for you on the swarm board: ${which}.`, wake].filter(Boolean).join("\n\n");
 	}
 
@@ -858,13 +921,15 @@ export class SwarmController implements SwarmSource {
 
 	/** Time warning before the deadline; keep-going for the coordinator when everyone is parked. */
 	private timedNudges(now: number): void {
-		const left = this.deadline !== undefined ? this.deadline - now : undefined;
+		// The deadline and the grace period run on the monotonic clock; `now` (wall) is for the board.
+		const mono = this.mono();
+		const left = this.deadline !== undefined ? this.deadline - mono : undefined;
 		// Time is up: one final round, then stop once everyone is idle or the grace period ends.
 		if (left !== undefined && left <= 0) {
 			if (!this.ending) {
 				this.finalRound();
-				this.endingAt = now;
-			} else if (this.idle() || now - (this.endingAt ?? now) >= this.opts.policy.finalMinutes * 60_000) {
+				this.endingAt = mono;
+			} else if (this.idle() || mono - (this.endingAt ?? mono) >= this.opts.policy.finalMinutes * 60_000) {
 				void this.stop("Time limit reached");
 			}
 			return;
@@ -975,8 +1040,34 @@ export class SwarmController implements SwarmSource {
 		return `Stopped @${id}`;
 	}
 
-	/** Coordinator reports the goal met: end the run. */
-	async finish(summary: string): Promise<RunResults> {
+	/**
+	 * Coordinator reports the goal met: end the run. In a timed run, before the time warning, the
+	 * work is not done while time remains: the call is refused with the keep-going section, unless
+	 * the coordinator names a blocker, which goes on the board and into results.json.
+	 */
+	async finish(summary: string, blocker?: string): Promise<RunResults | FinishRefusal> {
+		const left = this.timeLeftMs();
+		const early = left !== undefined && !this.ending && left > this.opts.policy.warnMinutes * 60_000;
+		const reason = blocker?.trim();
+		if (early && !reason) {
+			const keep =
+				section(this.prompts, "keep-going", this.runVars(left / 60_000)) ?? "Keep improving the weakest results.";
+			return {
+				refused: [
+					`swarm_finish refused: about ${minutesOf(left)} of the run's ${this.opts.policy.timeLimitMinutes} minutes remain, and it is accepted only in the last ${this.opts.policy.warnMinutes}.`,
+					keep,
+					"Only if a real blocker stops all useful work, call swarm_finish again with blocker set to the reason.",
+				].join("\n\n"),
+			};
+		}
+		if (early && reason) {
+			this.earlyFinish = { minutesLeft: Math.round((left / 60_000) * 10) / 10, blocker: reason };
+			this.board.postSync("system", {
+				kind: "system",
+				to: [],
+				text: `@coordinator finished early, with about ${minutesOf(left)} minutes left, for a blocker: ${reason}`,
+			});
+		}
 		this.board.postSync("coordinator", { kind: "result", text: summary });
 		return this.shutdown("done", summary);
 	}
@@ -1081,6 +1172,7 @@ export class SwarmController implements SwarmSource {
 			branch: { name: this.branch, ...(this.branchHead ? { commit: this.branchHead } : {}) },
 			prompts: { sources: this.prompts.sources, hash: this.prompts.hash },
 			stalls: this.stalls,
+			...(this.earlyFinish ? { earlyFinish: this.earlyFinish } : {}),
 			worktrees: {
 				removed: cleaned.removed.map((w) => w.path),
 				kept: cleaned.kept.map((k) => ({ path: k.worktree.path, reason: k.reason })),
