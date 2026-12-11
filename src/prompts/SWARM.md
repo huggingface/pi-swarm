@@ -47,7 +47,7 @@ Claim before you build, land small commits on `{{branch}}` often, and @mention @
 
 Your brief: {{brief}}
 
-You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases against the reference, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
+You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases against the reference, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 

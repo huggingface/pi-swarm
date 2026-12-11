@@ -35,7 +35,7 @@ Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `setting
 pi --provider llamacpp --model nanbeige4.3-3b
 ```
 
-In a git repository with at least one commit, each member works in its own git worktree and lands commits on a team branch; anywhere else, each member works in a subfolder of its own, and the subfolders are copied into `swarm-output/<run>/` when the run ends.
+In a git repository with at least one commit, each member works in its own git worktree and lands commits on a team branch; anywhere else, each member works in a subfolder of its own, and the subfolders are copied into `swarm-output/<run>/` when the run ends. Members' write and edit calls are kept to their own folder as a guardrail against mistakes; it is not a sandbox, and bash can write anywhere.
 
 ```text
 /swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.

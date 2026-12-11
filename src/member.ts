@@ -98,13 +98,23 @@ export function landsAt(abs: string): string | undefined {
  * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
  * change files only in their own workspace (cwd: a worktree, its own folder, or the checkout a
  * shared member works in) and in its private scratch folder. The check follows Pi's own path
- * rules and symbolic links, so a link inside the workspace cannot point a write elsewhere. A brief
- * that names an absolute path into the user's checkout would otherwise send a worker's writes there.
+ * rules and symbolic links, so a link inside the workspace cannot point a write elsewhere, and
+ * refuses files with other hard links, which an in-place write would change too. A brief that
+ * names an absolute path into the user's checkout would otherwise send a worker's writes there.
+ *
+ * Best-effort: this stops accidental writes outside a member's folder through write and edit.
+ * bash is not confined, and a path changed between this check and the write is not caught. It
+ * is a guardrail against model mistakes, not a sandbox.
  */
 export function outsideWorkspace(path: string, cwd: string, scratch?: string): string | undefined {
 	const target = landsAt(toolPath(path, cwd));
 	const roots = [cwd, ...(scratch ? [scratch] : [])].map((r) => landsAt(r) ?? r);
-	if (target && roots.some((r) => inside(r, target))) return undefined;
+	if (target && roots.some((r) => inside(r, target))) {
+		const st = lstatSync(target, { throwIfNoEntry: false });
+		if (st?.isFile() && st.nlink > 1)
+			return `${path} has other hard links, so writing it would change files outside your workspace too. Write a new file instead.`;
+		return undefined;
+	}
 	const where = scratch ? `your workspace (${cwd}) or your scratch folder (${scratch})` : `your workspace (${cwd})`;
 	return `${path} is outside ${where}${target ? "" : ", or goes through a broken symbolic link"}. Write only there, and name files by their path relative to your workspace.`;
 }

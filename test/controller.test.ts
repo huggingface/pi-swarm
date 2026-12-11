@@ -80,7 +80,8 @@ function land(c: SwarmController, cwd: string, report = true): string {
 	const head = g("rev-parse", c.branch);
 	const commit = g("commit-tree", `${head}^{tree}`, "-p", head, "-m", "landed");
 	g("update-ref", `refs/heads/${c.branch}`, commit);
-	if (report) c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.` });
+	if (report)
+		c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
 	return commit;
 }
 
@@ -810,12 +811,14 @@ describe("SwarmController with real Pi children", () => {
 			const unverified = (await c.finish("All landed and verified")) as FinishRefusal;
 			expect(unverified.refused).toMatch(/@verifier has not signed off on the last commit .* must name that commit/);
 			// A report on commit A does not cover commit B, landed after it; nor do posts that are not reports.
-			c.board.postSync("verifier", { text: `Checked ${a.slice(0, 7)}. @coordinator signed off.` });
+			c.board.postSync("verifier", { text: `Checked ${a.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
 			const b = land(c, cwd, false);
 			c.board.postSync("verifier", { text: `@worker-1 is ${b.slice(0, 7)} ready for me?` });
 			c.board.postSync("verifier", { text: "@coordinator still checking, all good so far" });
+			// A status or question to the coordinator naming the latest commit is not a sign-off either.
+			c.board.postSync("verifier", { text: `@coordinator should I test ${b.slice(0, 7)} on big files too?` });
 			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain(b.slice(0, 7));
-			c.board.postSync("verifier", { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.` });
+			c.board.postSync("verifier", { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
 			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
 		} finally {
 			await c.stop();

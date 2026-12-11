@@ -38,6 +38,8 @@ export interface Collected {
 	 * where one of its folders goes.
 	 */
 	skipped: string[];
+	/** Files that could not be copied (disk full, I/O or permission errors), with the reason. */
+	failed: { path: string; error: string }[];
 }
 
 const filesUnder = (dir: string, rel: string): string[] =>
@@ -53,7 +55,7 @@ const filesUnder = (dir: string, rel: string): string[] =>
  * does, nothing is copied.
  */
 export function collectFolder(from: string, to: string, root: string): Collected {
-	const out: Collected = { copied: [], skipped: [] };
+	const out: Collected = { copied: [], skipped: [], failed: [] };
 	if (!existsSync(from)) return out;
 	const rel = relative(root, to);
 	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`${to} is not inside ${root}`);
@@ -83,12 +85,15 @@ export function collectFolder(from: string, to: string, root: string): Collected
 					out.skipped.push(r);
 					continue;
 				}
-				mkdirSync(dst, { recursive: true });
 				try {
+					mkdirSync(dst, { recursive: true });
 					copyFileSync(s, d, constants.COPYFILE_EXCL);
 					out.copied.push(r);
-				} catch {
-					out.skipped.push(r);
+				} catch (err) {
+					// Only a name taken in the output folder is a conflict; anything else is a failed copy.
+					const code = (err as NodeJS.ErrnoException).code;
+					if (code === "EEXIST" || code === "ENOTDIR") out.skipped.push(r);
+					else out.failed.push({ path: r, error: code ?? (err as Error).message });
 				}
 			}
 		}

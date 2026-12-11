@@ -439,13 +439,21 @@ export class SwarmController implements SwarmSource {
 	 */
 	private collectOutputs(): NonNullable<RunResults["output"]> {
 		const dir = join(this.opts.cwd, "swarm-output", this.runId);
-		const all: Collected = { copied: [], skipped: [] };
+		const all: Collected = { copied: [], skipped: [], failed: [] };
 		for (const m of this.plan.members.filter(isChildRole)) {
 			const got = collectFolder(this.folderOf(m.id), join(dir, m.id), this.opts.cwd);
 			all.copied.push(...got.copied.map((f) => join(m.id, f)));
 			all.skipped.push(...got.skipped.map((f) => join(m.id, f)));
+			all.failed.push(...got.failed.map((f) => ({ ...f, path: join(m.id, f.path) })));
 		}
-		return { dir, ...all };
+		return {
+			dir,
+			copied: all.copied,
+			skipped: all.skipped,
+			...(all.failed.length
+				? { error: `could not copy ${all.failed.map((f) => `${f.path} (${f.error})`).join(", ")}` }
+				: {}),
+		};
 	}
 
 	// ── Start ────────────────────────────────────────────────────────────────
@@ -1173,9 +1181,10 @@ export class SwarmController implements SwarmSource {
 		if (busy.length)
 			unmet.push(`${busy.join(", ")} ${busy.length === 1 ? "is" : "are"} still working (a turn is in progress).`);
 		const verifier = this.plan.members.find((m) => m.role === "verifier")?.id;
-		// Only a verifier's post to the coordinator is a report; posts to workers and questions are not.
+		// Only a verifier's result post to the coordinator is a report: status updates and questions,
+		// even ones naming a commit, are not.
 		const reports = verifier
-			? this.board.entries.filter((e) => e.from === verifier && e.to.includes("coordinator"))
+			? this.board.entries.filter((e) => e.from === verifier && e.kind === "result" && e.to.includes("coordinator"))
 			: [];
 		const workers = this.plan.members.some((m) => m.role === "worker" && m.workspace.kind === "worktree");
 		if (this.noGit) {
@@ -1208,11 +1217,11 @@ export class SwarmController implements SwarmSource {
 				unmet.push(`No member has landed a commit on \`${this.branch}\` yet.`);
 			} else if (verifier && head && !(await this.namesCommit(reports, head))) {
 				unmet.push(
-					`@${verifier} has not signed off on the last commit of \`${this.branch}\` (${head.slice(0, 7)}): its report to @coordinator must name that commit.`,
+					`@${verifier} has not signed off on the last commit of \`${this.branch}\` (${head.slice(0, 7)}): its sign-off (a post to @coordinator with kind result) must name that commit.`,
 				);
 			}
 		} else if (verifier && !reports.length) {
-			unmet.push(`@${verifier} has not reported to @coordinator yet.`);
+			unmet.push(`@${verifier} has not signed off yet (a post to @coordinator with kind result).`);
 		}
 		return unmet;
 	}

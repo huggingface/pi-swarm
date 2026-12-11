@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -250,6 +250,12 @@ describe("repo-relative paths", () => {
 		expect(outsideWorkspace("link/hello.txt", ws, scratch)).toMatch(/outside your workspace/);
 		symlinkSync(join(checkout, "missing", "f"), join(ws, "dangling"));
 		expect(outsideWorkspace("dangling", ws, scratch)).toMatch(/broken symbolic link/);
+		// A file with another hard link outside would change there too.
+		writeFileSync(join(checkout, "orig.txt"), "user's\n");
+		linkSync(join(checkout, "orig.txt"), join(ws, "alias.txt"));
+		expect(outsideWorkspace("alias.txt", ws, scratch)).toMatch(/other hard links/);
+		writeFileSync(join(ws, "own.txt"), "mine\n");
+		expect(outsideWorkspace("own.txt", ws, scratch)).toBeUndefined();
 		// A workspace reached through a link is still the workspace.
 		symlinkSync(ws, join(base, "ws-link"));
 		expect(outsideWorkspace("a.py", join(base, "ws-link"), scratch)).toBeUndefined();

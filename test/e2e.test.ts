@@ -77,7 +77,7 @@ const script: Script = (r) => {
 	}
 	if (r.member === "verifier" && r.step === 2 && !seen.includes("signed off")) {
 		const sha = /\b[0-9a-f]{7,40}\b/.exec(JSON.stringify(r.messages.at(-1)))?.[0];
-		return { tool: "post_message", args: { text: `Tests pass on ${sha}. @coordinator signed off.` } };
+		return { tool: "post_message", args: { text: `Tests pass on ${sha}. @coordinator signed off.`, kind: "result" } };
 	}
 	return { tool: "swarm_wait" };
 };
