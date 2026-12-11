@@ -71,7 +71,8 @@ for (const { name, version, published } of young.sort((a, b) => b.published.loca
 }
 if (young.length) {
 	console.error(
-		`${young.length} locked version(s) are younger than ${days} days; pin older ones with package.json "overrides".`,
+		`${young.length} locked version(s) are younger than ${days} days: regenerate the lockfile with ` +
+			`\`npm install --before=<date>\`, or pin older versions with package.json "overrides".`,
 	);
 }
 if (young.length || errors.length) process.exit(1);
