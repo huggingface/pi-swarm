@@ -1,6 +1,6 @@
 # pi-swarm
 
-A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task across a coordinator, workers and a verifier who hand off work on a local board. Pi proposes the roles and briefs, you approve before anything starts, and you stay in your normal Pi conversation while the swarm runs. Every member uses the same hosted model, `Qwen/Qwen3.8-27B`, pinned to one HF Inference Provider.
+A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task across a coordinator, workers and a verifier who hand off work on a local board. Pi proposes the roles and briefs, you approve before anything starts, and you stay in your normal Pi conversation while the swarm runs. Every member runs on your session's model: a hosted `Qwen/Qwen3.8-27B` pinned to one HF Inference Provider, or a local model served by llama.cpp.
 
 The design is in [docs/PLAN.md](docs/PLAN.md).
 
@@ -8,27 +8,45 @@ The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ![The running tray above the editor](docs/screens/7b-running.png)
 
-## Quickstart
+## Install
 
-> **No API key?** [Run a swarm on your Mac with llama.cpp](docs/quickstart-llama-cpp-mac.md): every step from a clean 32 GB Apple-silicon Mac to a finished smoke run, on a local Nanbeige4.3-3B.
+Needs Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.8 or later (`npm i -g @earendil-works/pi-coding-agent`). Then:
 
-Requires Node.js 22.19 or later (check with `node -v`; upgrade with `nvm install 22` or `brew install node@22`) and [Pi](https://github.com/earendil-works/pi) 1.8 or later (install: `npm i -g @earendil-works/pi-coding-agent`). Behind an npm mirror that refuses recently published versions (`E451 … too new`), install with a cutoff date instead: `npm i -g --before=2026-12-06 @earendil-works/pi-coding-agent@1.8.0`.
-
-```bash
-git clone https://github.com/huggingface/pi-swarm.git
-cd pi-swarm && npm install
-
-# Try it for one session
-pi -e /path/to/pi-swarm
-
-# Or install it for every session
-pi install /path/to/pi-swarm
+```sh
+pi install git:github.com/huggingface/pi-swarm
 ```
 
-To run on hosted Qwen3.8-27B, set `HF_TOKEN` and add the pinned model IDs to `~/.pi/agent/models.json`; [docs/models.example.json](docs/models.example.json) has entries for the `:wafer`, `:cerebras` and `:tenstorrent` pins. Then start Pi on one pin:
+To try it for one session without installing, start Pi with `pi -e git:github.com/huggingface/pi-swarm`. If you installed it from a local clone before, `pi remove` that path first (`pi list` shows it): two copies register the same tools and conflict. Behind an npm mirror that refuses recent releases (`E451`), or from a clean Mac, see [installing the tools](docs/llama-cpp.md#install-the-tools-).
 
-```bash
-pi -e /path/to/pi-swarm --provider huggingface --model Qwen/Qwen3.8-27B:wafer
+## Try it on a local model
+
+With a recent [llama.cpp](https://github.com/ggml-org/llama.cpp), serve Nanbeige4.3-3B:
+
+```sh
+llama-server -hf Nanbeige/Nanbeige4.3-3B-GGUF:Q8_0 --alias nanbeige4.3-3b --jinja \
+  -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 131072 -np 4 \
+  --temp 0.6 --top-p 0.95 --top-k 20 \
+  --host 127.0.0.1 --port 8080
+```
+
+Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with the `llamacpp` provider shown in the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi), or add that entry under `providers` if the file exists. Then, in any git repository with at least one commit, start Pi on the model and ask for a team:
+
+```sh
+pi --provider llamacpp --model nanbeige4.3-3b
+```
+
+```text
+/swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
+```
+
+The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, troubleshooting and teardown.
+
+## Hosted Qwen3.8-27B
+
+Set `HF_TOKEN` and add the pinned model IDs to `~/.pi/agent/models.json`; [docs/models.example.json](docs/models.example.json) has entries for the `:wafer`, `:cerebras` and `:tenstorrent` pins. Then start Pi on one pin:
+
+```sh
+pi --provider huggingface --model Qwen/Qwen3.8-27B:wafer
 ```
 
 ## Commands
@@ -72,8 +90,6 @@ Three product decisions are settings, so they are easy to change. Put overrides 
 
 Members' prompts, wake messages, the run's keep-going, time-warning and final messages, and the board tools' descriptions come from templated SWARM.md sections. The extension bundles a default; a project overrides any section with `SWARM.md` or `.pi/SWARM.md`. Format and placeholders: [docs/swarm-md.md](docs/swarm-md.md).
 
-To run a swarm on a local model served by `llama-server`, see [docs/llama-cpp.md](docs/llama-cpp.md). It includes a [32 GB Mac setup](docs/llama-cpp.md#local-llamacpp-on-a-32-gb-mac) with a repeatable smoke test, and [a step-by-step quickstart](docs/quickstart-llama-cpp-mac.md) for it.
-
 ## How a run works
 
 1. `/swarm <goal>` sends a planning prompt. The model calls `swarm_plan` with workers and a verifier; you approve the card.
@@ -94,6 +110,16 @@ Each run keeps its files in `.pi/swarms/<run-id>/`: `board.jsonl`, `plan.json`, 
 These are real Pi 1.9.0 captures of the fixture scenes (`/swarm demo …`). `npm run capture` regenerates them: it runs Pi in a pseudo-terminal with a stub router standing in for `router.huggingface.co`, so it makes no network calls. It needs `node-pty`, `@xterm/headless` and `playwright-core` installed where you run it (`npm i --no-save node-pty @xterm/headless playwright-core`) and a Chromium (`CHROMIUM_PATH` or `PLAYWRIGHT_BROWSERS_PATH`).
 
 ## Development
+
+Work from a clone, and load it into Pi from there:
+
+```bash
+git clone https://github.com/huggingface/pi-swarm.git && cd pi-swarm
+npm ci
+pi -e .
+```
+
+[docs/smoke-plan.json](docs/smoke-plan.json) is a fixed team (a coordinator, two workers and a verifier with a two-file task) for checking a model end to end without the planning step: copy it into a test repository and run `/swarm plan <path>`, where the path is relative to the repository.
 
 ```bash
 npm run lint       # biome

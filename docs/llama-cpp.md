@@ -4,7 +4,7 @@ A swarm can run on a model served by `llama-server` instead of a hosted provider
 
 ## Provider config
 
-[llama-cpp.models.json](llama-cpp.models.json) adds a `llamacpp` provider for a `llama-server` at `http://127.0.0.1:8080/v1`. Merge it into Pi's `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR/models.json`), then select it with `--provider llamacpp --model qwen3.8-27b` or `/model`.
+[llama-cpp.models.json](llama-cpp.models.json) adds a `llamacpp` provider for a `llama-server` at `http://127.0.0.1:8080/v1`. Add its `llamacpp` entry to the `providers` in Pi's `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR/models.json`), then select it with `--provider llamacpp --model qwen3.8-27b` or `/model`.
 
 | Setting                 | Value                | Why                                                                                         |
 | ----------------------- | -------------------- | ------------------------------------------------------------------------------------------- |
@@ -28,7 +28,7 @@ Pi's built-in `llama.cpp` provider (`/login llama.cpp`, the `llama serve` router
 
 ## Local: llama.cpp on a 32 GB Mac
 
-To follow it step by step, from installing Node to a finished smoke run, use the [Mac quickstart](quickstart-llama-cpp-mac.md). This section explains the choices behind it.
+The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four steps. This section explains the choices behind it, installs the tools from a clean Mac, and has troubleshooting and teardown.
 
 This setup is for watching a small team coordinate on the board, not for the best possible code. It runs a coordinator, two workers and a verifier within the memory of a 32 GB Apple-silicon Mac.
 
@@ -60,7 +60,7 @@ llama-server -hf Nanbeige/Nanbeige4.3-3B-GGUF:Q8_0 --alias nanbeige4.3-3b --jinj
 | `--jinja`                            | uses the model's own chat template, which is what turns tool calls into OpenAI `tool_calls` (on by default in recent builds; kept explicit) |
 | `-ngl 999`                           | every layer on the GPU                                                                                                                      |
 | `-fa on -ctk q8_0 -ctv q8_0`         | 8-bit KV cache, half the size of f16 and the cache the `Q8_0` was verified with; a quantized V cache needs flash attention                  |
-| `-c 131072 -np 4`                    | 4 slots of 32,768 tokens: one per member of the smoke test (coordinator, 2 workers, verifier), matching `contextWindow` 32768               |
+| `-c 131072 -np 4`                    | 4 slots of 32,768 tokens: one per member of a four-member team (coordinator, 2 workers, verifier), matching `contextWindow` 32768           |
 | `--temp 0.6 --top-p 0.95 --top-k 20` | the GGUF's own defaults, which Pi relies on because it sends no sampling settings (see below)                                               |
 | `--host 127.0.0.1 --port 8080`       | local only, at the provider's `baseUrl` (`llama-server` now defaults to port 9931)                                                          |
 
@@ -101,25 +101,113 @@ sudo sysctl iogpu.wired_limit_mb=24576
 
 `0` restores the default. Leave at least 8 GB for macOS and the Pi processes (one per member). Wired GPU memory cannot be paged out, so set too high, the rest of the system swaps or stalls. This is an undocumented tunable that may change between macOS releases.
 
+### Install the tools 🍎
+
+The [quickstart](quickstart-llama-cpp-mac.md) assumes Pi and llama.cpp are installed. On a clean Mac, install [Homebrew](https://brew.sh) first (skip this if `brew --version` works) and run the commands it prints under **Next steps**, which put `brew` on your `PATH`:
+
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+Then install Node, llama.cpp, `jq` (used by the server check), Pi and pi-swarm:
+
+```sh
+brew install node llama.cpp jq
+npm i -g @earendil-works/pi-coding-agent@1.8.0 --before=2026-12-06
+pi install git:github.com/huggingface/pi-swarm
+```
+
+`node -v` should print v22.19.0 or later, and `pi --version` should print `1.8.0`. With nvm instead of Homebrew's Node: `nvm install 22 && nvm alias default 22`. `--before` keeps npm to versions published before that date, so a registry that refuses recent releases (`E451`) still serves every dependency. `pi install git:github.com/huggingface/pi-swarm` clones it into `~/.pi/agent/git/github.com/huggingface/pi-swarm`; `pi update` pulls the latest. Members commit their work, so set `git config --global user.name` and `user.email` if they are empty.
+
+### Check the server
+
+With `llama-server` running, check that it answers and that it turns the model's tool calls into OpenAI `tool_calls`:
+
+```sh
+curl -s 127.0.0.1:8080/health
+curl -s 127.0.0.1:8080/v1/models | jq -r '.data[].id'
+curl -s 127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "nanbeige4.3-3b",
+  "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+  "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+  "chat_template_kwargs": {"enable_thinking": false}
+}' | jq '.choices[0] | {finish_reason, tool_calls: .message.tool_calls}'
+```
+
+Expect `{"status":"ok"}` (or `503 Loading model` while the weights load), then `nanbeige4.3-3b`. The last request should print `"finish_reason": "tool_calls"` and a `get_weather` call with `"arguments": "{\"city\":\"Paris\"}"`. A plain-text answer means the chat template is not parsing tool calls (see [Troubleshooting](#troubleshooting)).
+
+### Point Pi at the server
+
+The quickstart's `models.json` has Nanbeige and Qwen3.5-9B. To use the other models too, open `~/.pi/agent/models.json` and add the entries you want from the `models` list in [llama-cpp.models.json](llama-cpp.models.json) to your `llamacpp` provider's `models`. `pi --list-models llamacpp` then lists them.
+
 ### Run a swarm
 
-1. Merge [llama-cpp.models.json](llama-cpp.models.json) into `~/.pi/agent/models.json`. It adds the `llamacpp` provider with `nanbeige4.3-3b`, `qwen3.5-9b`, `lfm2.5-24b-a2b` and `qwen3.8-27b`.
-2. Let every slot run a turn at once with `.pi/swarm.json` in the project (the default is 2):
+By default two members think at once. To let every slot run a turn at once, create `.pi/swarm.json` in your project (or `~/.pi/agent/swarm.json` for every project) with:
 
-   ```json
-   { "maxActiveTurns": 4 }
-   ```
+```json
+{ "maxActiveTurns": 4 }
+```
 
-3. Start Pi on the local model with the extension, then plan as usual. Drop `-e /path/to/pi-swarm` if you ran `pi install` on it:
+In any git repository with at least one commit, start Pi on the local model and plan as usual:
 
-   ```sh
-   pi -e /path/to/pi-swarm --provider llamacpp --model nanbeige4.3-3b
-   ```
+```sh
+pi --provider llamacpp --model nanbeige4.3-3b
+```
 
-   `/swarm <goal>` asks the model for 2–4 members. With `-np 4`, ask for two workers and a verifier in the goal. With `-np 3`, ask for two workers and no verifier. Requests beyond the slot count wait in `llama-server`'s queue.
+`/swarm <goal>` asks the model for 2–4 members. With `-np 4`, ask for two workers and a verifier in the goal. With `-np 3`, ask for two workers and no verifier. Requests beyond the slot count wait in `llama-server`'s queue. Without `pi install`, load the extension for one session with `pi -e git:github.com/huggingface/pi-swarm`.
 
-### Smoke test
+`/swarm` commands and shortcuts work while the coordinator is busy. With a subcommand typed out in full, the first `Enter` accepts the menu's suggestion and the second runs it.
 
-[smoke-plan.json](smoke-plan.json) is a fixed team of a coordinator, two workers and a verifier with a two-file task, which you can run as often as you like in a throwaway repository. The [quickstart](quickstart-llama-cpp-mac.md#8-run-the-smoke-swarm-t2) has the commands and the lines a working run prints. In order: `@impl` and `@tests` claim their files; each lands a commit and posts its SHA, which wakes the members it mentions; `@verifier` runs `node --test` and reports to `@coordinator`; the coordinator calls `swarm_finish`.
+```text
+alt+s            board: roster, posts and the selected message (↑↓, enter, f follow, o open member, n nudge, esc back)
+alt+t            stall triage, when the tray shows ⚠
+/swarm status    members, tokens and cost in the transcript
+/swarm stop      end the run early; the board and branches are kept
+```
 
-In our board test (3 trials of this plan on llama.cpp on a GPU), Nanbeige4.3-3B got there in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Re-run in a fresh repository, keep the plan this small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger choice when Nanbeige keeps failing.
+### What to expect
+
+Nanbeige4.3-3B is a 3B model. In our board test (3 trials of a fixed four-member plan on llama.cpp on a GPU), it completed the full cycle of claims, commits, the verifier's sign-off and `swarm_finish` in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Try again, keep goals small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger but slower choice when Nanbeige keeps failing.
+
+### Troubleshooting
+
+**`npm error code E451` … too new.** Your registry refuses releases younger than a few days. Install Pi exactly as in [Install the tools](#install-the-tools-), with the pinned version and `--before`. `pi install` needs no flag: pi-swarm's lockfile only pins older versions.
+
+**`npm warn EBADENGINE`, then `SyntaxError: … enableCompileCache` from `pi`.** Node is older than 22.19. Global packages belong to one Node version, so after switching, reinstall Pi and check which one runs:
+
+```sh
+node -v && which pi && pi --version
+```
+
+**`couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8080`.** Something else holds the port. Stop it, or serve on another port and change `baseUrl` in `~/.pi/agent/models.json` to match. Keep `--port` explicit: `llama-server` now defaults to 9931, not 8080.
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN
+```
+
+**`unknown model architecture: 'nanbeige'`.** The llama.cpp build predates Nanbeige support (v0.4.0, August 2026). Run `brew upgrade llama.cpp` and check `llama-server --version`.
+
+**The [server check](#check-the-server) answers in prose, or says `tools param requires --jinja flag`.** The server is not parsing tool calls. Start it exactly as in [Serve the model](#serve-the-model), with `--jinja` and no `--chat-template`. In Pi the same fault shows as members printing tool calls as text and never posting.
+
+**`llama-server` fails to allocate memory, or macOS starts swapping.** 🍎 Serve three slots with `-c 98304 -np 3` (about 14.8 GB in all) and set `maxActiveTurns` to 3; one member then waits for a free slot. Or raise the GPU's share of memory until the next reboot, leaving at least 8 GB for macOS and the Pi processes (`0` restores the default):
+
+```sh
+sudo sysctl iogpu.wired_limit_mb=24576
+```
+
+**The first replies take a minute or more.** Each member's first turn reads Pi's system prompt and tools, about 3,000 tokens, with four members sharing one GPU. Later turns reuse the cached prefix and start quickly. `llama-server`'s log shows `prompt processing … progress` while it works.
+
+**A member is `waiting` and nothing moves, or the tray shows `⚠ stalled`.** A waiting member is parked until someone `@mention`s it. Open the board with `alt+s` to see who it waits on. Then open triage with `alt+t` (`/swarm triage`) and press `d` to deliver its unread posts, `n` to nudge it, or `c` or `k` to compact or replace it.
+
+**The verifier signed off, but the coordinator doesn't finish.** Posts for the coordinator wait until its current turn ends, and pressing `esc` mid-turn drops them. The board keeps every post, so tell the coordinator where to look:
+
+```text
+Read the board: @verifier signed off in #14. Propose the merge and call swarm_finish.
+```
+
+### Teardown
+
+Stop `llama-server` with `Ctrl+C`. The cached model (4.4 GB) stays for the next start. `llama-server --cache-list` shows what `-hf` has downloaded, and deleting `~/.cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-3B-GGUF` frees the space.
+
+To undo the Pi side too, run `pi remove git:github.com/huggingface/pi-swarm` and delete the `llamacpp` entry from `~/.pi/agent/models.json`. A run's branches (`swarm/<run-id>/…`) and its folder under `.pi/swarms/` stay in the project until you delete them.
