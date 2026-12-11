@@ -16,7 +16,7 @@ Needs Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.8 
 pi install git:github.com/huggingface/pi-swarm
 ```
 
-To try it for one session without installing, start Pi with `pi -e git:github.com/huggingface/pi-swarm`. Behind an npm mirror that refuses recent releases (`E451`), or from a clean Mac, see [installing the tools](docs/llama-cpp.md#install-the-tools-).
+To try it for one session without installing, start Pi with `pi -e git:github.com/huggingface/pi-swarm`. If you installed it from a local clone before, `pi remove` that path first (`pi list` shows it): two copies register the same tools and conflict. Behind an npm mirror that refuses recent releases (`E451`), or from a clean Mac, see [installing the tools](docs/llama-cpp.md#install-the-tools-).
 
 ## Try it on a local model
 
@@ -36,7 +36,7 @@ pi --provider llamacpp --model nanbeige4.3-3b
 ```
 
 ```text
-/swarm Write hello.txt containing hello and world.txt containing world. Use two workers, one per file, and a verifier that checks both.
+/swarm Two workers each commit one file to the team branch, using relative paths: hello.txt containing hello, and world.txt containing world. A verifier then checks both files on the team branch. Finish only after the verifier reports.
 ```
 
 The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, a repeatable smoke test, troubleshooting and teardown.

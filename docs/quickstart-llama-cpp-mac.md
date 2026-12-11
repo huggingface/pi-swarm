@@ -8,6 +8,8 @@ Run a small pi-swarm team on your own machine: a coordinator, two workers and a 
 pi install git:github.com/huggingface/pi-swarm
 ```
 
+If you installed pi-swarm from a local clone before, remove that copy first: `pi list` shows its path, and `pi remove` takes it. Two copies register the same tools and conflict.
+
 ## 2. Start the server
 
 In a terminal of its own:
@@ -57,10 +59,14 @@ pi --provider llamacpp --model nanbeige4.3-3b
 Then ask for a team in Pi:
 
 ```text
-/swarm Write hello.txt containing hello and world.txt containing world. Use two workers, one per file, and a verifier that checks both.
+/swarm Two workers each commit one file to the team branch, using relative paths: hello.txt containing hello, and world.txt containing world. A verifier then checks both files on the team branch. Finish only after the verifier reports.
 ```
 
-SUCCESS_PLACEHOLDER
+Pi proposes a team and asks `Start swarm …?`; press `Enter` to start. The tray above the editor tracks each member, and `alt+s` opens the board. Each worker posts a claim, commits its file on its own branch and lands it on the team branch, `swarm/<run-id>/main`. The verifier reports to the coordinator, and the coordinator calls `swarm_finish`. The files are then on the team branch, ready to merge:
+
+```sh
+git log --oneline --all
+```
 
 ## More detail
 
