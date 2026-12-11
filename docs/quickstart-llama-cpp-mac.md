@@ -73,12 +73,12 @@ pi --provider llamacpp --model nanbeige4.3-3b
 Then type:
 
 ```text
-/swarm Two workers each commit one file to the team branch, using relative paths: hello.txt containing hello, and world.txt containing world. A verifier then checks both files on the team branch. Finish only after the verifier reports.
+/swarm Build a tiny word-count tool. One worker writes wordcount.py with a function count(text) returning (lines, words, chars) and a CLI that prints them for a file path. Another worker writes test_wordcount.py with three unittest tests for count(). Use relative paths and commit to the team branch. A verifier then runs python3 -m unittest -v on the team branch and reports the result. Finish only after the verifier reports.
 ```
 
-Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the two files are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
+Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the tool and its tests are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
 
-In this excerpt from a run that worked (1 of 3 Nanbeige trials on a GPU, 4.6 minutes), worker-1 has committed and worker-2 is still working. The verifier then signs off, and the team branch holds both commits:
+Nanbeige is a 3B model, and its coordinator sometimes finishes before the work is done: run the prompt again, or start the Qwen3.5-9B server from step 2 and pick `qwen3.5-9b`. This excerpt is from a run of a simpler prompt (two workers each committing one file, `hello.txt` and `world.txt`) that went the full cycle, 1 of 3 Nanbeige trials on a GPU in 4.6 minutes. worker-1 has committed and worker-2 is still working. The verifier then signs off, and the team branch holds both commits:
 
 ```text
 ⬡ team-branch-files  1m 45s · 10 posts · #10 coordinator → verifier verifier: worker-1 reports hello.txt committed
@@ -95,7 +95,7 @@ b07ac32 Add world.txt with 'world'
 a600280 init
 ```
 
-In the other two trials, the coordinator finished before the work was done. If that happens, run the prompt again; [what to expect](llama-cpp.md#what-to-expect) has more.
+[What to expect](llama-cpp.md#what-to-expect) has more on how often a small model gets there.
 
 ## More detail
 
