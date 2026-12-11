@@ -1,4 +1,4 @@
-// Keeps the README, the quickstart, the llama.cpp guide, their models.json and the smoke plan in step,
+// Keeps the README, the quickstart, the llama.cpp guide, their models.json and the test plan in step,
 // so the copy-paste setup cannot drift from the repo.
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,7 +110,7 @@ describe("llama.cpp docs", () => {
 		expect(new Set(mac()).size).toBe(1);
 	});
 
-	it("the smoke plan builds, fits the Mac command's slots and maxActiveTurns, and mentions only its roster", () => {
+	it("docs/smoke-plan.json builds, fits the Mac command's slots and maxActiveTurns, and mentions only its roster", () => {
 		const raw = JSON.parse(read("docs/smoke-plan.json")) as PlanInput;
 		const model = provider.models.find((m: { id: string }) => m.id === MAC);
 		const plan = buildPlan(
@@ -141,6 +141,12 @@ describe("quickstart", () => {
 	it("is four steps, with no path to a pi-swarm checkout", () => {
 		expect(all(/^## (\d)\. /gm, quickstart)).toEqual(["1", "2", "3", "4"]);
 		expect(quickstart).not.toMatch(/~\/\.pi\/agent\/git|\/path\/to|~\/pi-swarm/);
+	});
+
+	it("runs the swarm from the user's own repository, with no setup commands", () => {
+		const step4 = quickstart.slice(quickstart.indexOf("## 4. "), quickstart.indexOf("## More detail"));
+		expect(shBlocks(step4)).toEqual([`pi --provider llamacpp --model ${MAC}\n`]);
+		expect(step4).toContain("In any git repository with at least one commit");
 	});
 
 	it("its models.json passes Pi's schema and matches docs/llama-cpp.models.json", async () => {
@@ -192,11 +198,9 @@ describe("install and paths", () => {
 		expect(page["README.md"]).toContain(`Node.js ${node.replace(/\.0$/, "")} or later`);
 	});
 
-	it("every repo path it copies from the installed clone, and every link and anchor, exists", () => {
-		const paths = all(new RegExp(`${CLONE.replace(/[.]/g, "\\.")}/([\\w./-]+)`, "g")).map((p) => p.replace(/[.]$/, ""));
-		expect(paths).toEqual(expect.arrayContaining(["docs/llama-cpp.models.json", "docs/smoke-plan.json"]));
-		for (const p of paths) expect(existsSync(join(root, p)), p).toBe(true);
+	it("names the installed clone once, and every link and anchor exists", () => {
 		expect(guide).toContain(`clones it into \`${CLONE}\``);
+		expect(doc.split(CLONE).length - 1, "only the install note names the clone").toBe(1);
 
 		for (const p of PAGES) {
 			for (const [, file, anchor] of page[p].matchAll(/\]\(([\w./-]*\.md)?(?:#([\w-]+))?\)/g)) {
@@ -217,26 +221,19 @@ describe("install and paths", () => {
 		for (const id of all(/"model": "([^"]+)"/g)) expect(ids).toContain(id);
 	});
 
-	it("starts /swarm plan on the plan file the smoke test copies in", () => {
-		const [dest] = all(/cp \S+\/docs\/smoke-plan\.json (\S+)/g);
-		const [planArg] = all(/`\/swarm plan (\S+)`/g, guide);
-		expect(dest).toBe(".pi/");
-		expect(planArg).toBe(`${dest}smoke-plan.json`);
-	});
-
 	it("has no comments in shell blocks, which interactive zsh would pass on as arguments", () => {
 		for (const block of shBlocks(doc)) {
 			for (const line of block.split("\n")) expect(line, line).not.toMatch(/(^|\s)#(\s|$)/);
 		}
 	});
 
-	it("runs the smoke test in a fresh mktemp directory and deletes only that and the model cache", () => {
-		expect(guide).toContain(`SMOKE=$(mktemp -d "\${TMPDIR:-/tmp}/swarm-smoke.XXXXXX")`);
-		const targets = all(/rm -rf (\S+)/g);
-		expect(targets).toContain('"$SMOKE"');
-		for (const t of targets)
-			expect(t, t).toMatch(/^("\$SMOKE"|~\/\.cache\/huggingface\/hub\/models--[\w.-]+--[\w.-]+)$/);
+	it("leaves config files and the cache to the user: no shell block writes, copies or deletes files", () => {
+		for (const block of shBlocks(doc)) {
+			for (const line of block.split("\n")) {
+				expect(line, line).not.toMatch(/>|(^|\s)(cp|mv|rm|tee|mktemp|mkdir)\s|^\s*[A-Z_]+=/);
+			}
+		}
 		const [org, repo] = (flag(mac()[0] ?? "", "-hf") ?? "").replace(/:.*$/, "").split("/");
-		expect(guide).toContain(`rm -rf ~/.cache/huggingface/hub/models--${org}--${repo}`);
+		expect(guide).toContain(`~/.cache/huggingface/hub/models--${org}--${repo}`);
 	});
 });

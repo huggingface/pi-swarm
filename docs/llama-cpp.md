@@ -4,7 +4,7 @@ A swarm can run on a model served by `llama-server` instead of a hosted provider
 
 ## Provider config
 
-[llama-cpp.models.json](llama-cpp.models.json) adds a `llamacpp` provider for a `llama-server` at `http://127.0.0.1:8080/v1`. Merge it into Pi's `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR/models.json`), then select it with `--provider llamacpp --model qwen3.8-27b` or `/model`.
+[llama-cpp.models.json](llama-cpp.models.json) adds a `llamacpp` provider for a `llama-server` at `http://127.0.0.1:8080/v1`. Add its `llamacpp` entry to the `providers` in Pi's `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR/models.json`), then select it with `--provider llamacpp --model qwen3.8-27b` or `/model`.
 
 | Setting                 | Value                | Why                                                                                         |
 | ----------------------- | -------------------- | ------------------------------------------------------------------------------------------- |
@@ -28,7 +28,7 @@ Pi's built-in `llama.cpp` provider (`/login llama.cpp`, the `llama serve` router
 
 ## Local: llama.cpp on a 32 GB Mac
 
-The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four steps. This section explains the choices behind it, installs the tools from a clean Mac, and has a repeatable smoke test, troubleshooting and teardown.
+The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four steps. This section explains the choices behind it, installs the tools from a clean Mac, and has troubleshooting and teardown.
 
 This setup is for watching a small team coordinate on the board, not for the best possible code. It runs a coordinator, two workers and a verifier within the memory of a 32 GB Apple-silicon Mac.
 
@@ -60,7 +60,7 @@ llama-server -hf Nanbeige/Nanbeige4.3-3B-GGUF:Q8_0 --alias nanbeige4.3-3b --jinj
 | `--jinja`                            | uses the model's own chat template, which is what turns tool calls into OpenAI `tool_calls` (on by default in recent builds; kept explicit) |
 | `-ngl 999`                           | every layer on the GPU                                                                                                                      |
 | `-fa on -ctk q8_0 -ctv q8_0`         | 8-bit KV cache, half the size of f16 and the cache the `Q8_0` was verified with; a quantized V cache needs flash attention                  |
-| `-c 131072 -np 4`                    | 4 slots of 32,768 tokens: one per member of the smoke test (coordinator, 2 workers, verifier), matching `contextWindow` 32768               |
+| `-c 131072 -np 4`                    | 4 slots of 32,768 tokens: one per member of a four-member team (coordinator, 2 workers, verifier), matching `contextWindow` 32768           |
 | `--temp 0.6 --top-p 0.95 --top-k 20` | the GGUF's own defaults, which Pi relies on because it sends no sampling settings (see below)                                               |
 | `--host 127.0.0.1 --port 8080`       | local only, at the provider's `baseUrl` (`llama-server` now defaults to port 9931)                                                          |
 
@@ -103,19 +103,21 @@ sudo sysctl iogpu.wired_limit_mb=24576
 
 ### Install the tools 🍎
 
-The [quickstart](quickstart-llama-cpp-mac.md) assumes Pi and llama.cpp are installed. From a clean Mac, install Homebrew (skip the first three lines if `brew --version` works), then Node 22.19 or later, llama.cpp, `jq`, Pi and pi-swarm:
+The [quickstart](quickstart-llama-cpp-mac.md) assumes Pi and llama.cpp are installed. On a clean Mac, install [Homebrew](https://brew.sh) first (skip this if `brew --version` works) and run the commands it prints under **Next steps**, which put `brew` on your `PATH`:
 
 ```sh
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
-eval "$(/opt/homebrew/bin/brew shellenv)"
-brew install node@22 llama.cpp jq
-echo 'export PATH="$(brew --prefix node@22)/bin:$PATH"' >> ~/.zshrc && exec zsh
+```
+
+Then install Node, llama.cpp, `jq` (used by the server check), Pi and pi-swarm:
+
+```sh
+brew install node llama.cpp jq
 npm i -g @earendil-works/pi-coding-agent@1.8.0 --before=2026-12-06
 pi install git:github.com/huggingface/pi-swarm
 ```
 
-`node -v` should print v22.19.0 or later, and `pi --version` should print `1.8.0`. With nvm instead of Homebrew's Node: `nvm install 22 && nvm alias default 22`. `--before` keeps npm to versions published before that date, so a registry that refuses recent releases (`E451`) still serves every dependency. `pi install git:github.com/huggingface/pi-swarm` clones it into `~/.pi/agent/git/github.com/huggingface/pi-swarm`, where the commands below find its docs. Members commit their work, so set `git config --global user.name` and `user.email` if they are empty.
+`node -v` should print v22.19.0 or later, and `pi --version` should print `1.8.0`. With nvm instead of Homebrew's Node: `nvm install 22 && nvm alias default 22`. `--before` keeps npm to versions published before that date, so a registry that refuses recent releases (`E451`) still serves every dependency. `pi install git:github.com/huggingface/pi-swarm` clones it into `~/.pi/agent/git/github.com/huggingface/pi-swarm`; `pi update` pulls the latest. Members commit their work, so set `git config --global user.name` and `user.email` if they are empty.
 
 ### Check the server
 
@@ -137,23 +139,17 @@ Expect `{"status":"ok"}` (or `503 Loading model` while the weights load), then `
 
 ### Point Pi at the server
 
-The quickstart's `models.json` has Nanbeige only. To add every model in [llama-cpp.models.json](llama-cpp.models.json) and keep your other providers, merge it in; the old file stays in `models.json.bak`:
-
-```sh
-f=~/.pi/agent/models.json; mkdir -p ~/.pi/agent; [ -f "$f" ] || echo '{}' > "$f"
-cp "$f" "$f.bak" && jq -s '.[0] * .[1]' "$f.bak" ~/.pi/agent/git/github.com/huggingface/pi-swarm/docs/llama-cpp.models.json > "$f"
-pi --list-models llamacpp
-```
+The quickstart's `models.json` has Nanbeige only. To use the other models too, open `~/.pi/agent/models.json` and add the entries you want from the `models` list in [llama-cpp.models.json](llama-cpp.models.json) to your `llamacpp` provider's `models`. `pi --list-models llamacpp` then lists them.
 
 ### Run a swarm
 
-Let every slot run a turn at once with `.pi/swarm.json` in the project (the default is 2):
+By default two members think at once. To let every slot run a turn at once, create `.pi/swarm.json` in your project (or `~/.pi/agent/swarm.json` for every project) with:
 
 ```json
 { "maxActiveTurns": 4 }
 ```
 
-Start Pi on the local model, then plan as usual:
+In any git repository with at least one commit, start Pi on the local model and plan as usual:
 
 ```sh
 pi --provider llamacpp --model nanbeige4.3-3b
@@ -170,70 +166,9 @@ alt+t            stall triage, when the tray shows ⚠
 /swarm stop      end the run early; the board and branches are kept
 ```
 
-### Smoke test
-
-[smoke-plan.json](smoke-plan.json) is a fixed team of a coordinator, two workers and a verifier with a two-file task. Run it in a fresh throwaway repository; `mktemp` makes a new, empty directory, so nothing of yours is touched, and the steps below use `$SMOKE`:
-
-```sh
-SMOKE=$(mktemp -d "${TMPDIR:-/tmp}/swarm-smoke.XXXXXX") && echo "SMOKE=$SMOKE"
-cd "$SMOKE" && git init -q && git commit -q --allow-empty -m init
-mkdir -p .pi && echo '{ "maxActiveTurns": 4 }' > .pi/swarm.json
-cp ~/.pi/agent/git/github.com/huggingface/pi-swarm/docs/smoke-plan.json .pi/
-pi --provider llamacpp --model nanbeige4.3-3b
-```
-
-In Pi, run `/swarm plan .pi/smoke-plan.json` (the path is relative to the project; `~` is not expanded) and choose **Start**. A working run goes through these stages. The first excerpt is from a Nanbeige4.3-3B run; the others are from a full run of this smoke test on Qwen3.5-4B, on CPU. Times, SHAs and wording will differ.
-
-1. **Members start.** The tray above the editor shows the run, and each member `working` and `woken`. Posts #1–#3 are the briefs. The first replies take a minute or two.
-
-   ```text
-   ⬡ smoke  1m 7s · 4 posts · #4 system started 3 members on nanbeige4.3-3b · worktrees swarm/smoke-20261211-124845-5f3d/impl, …
-     ● impl       working   ↑    0 ↓    0       $0  ctx     0  woken      read #0 · no posts yet
-   ```
-
-2. **Claims.** Each member posts what it takes on.
-
-   ```text
-   #5  11:46  verifier → coordinator, …  @coordinator Taking #3 (final verification). Waiting for @impl and @tests to land their commits first.
-   #6  11:46  tests → coordinator, ver…  @coordinator Claimed: sum.test.mjs - write node:test tests verifying sum(2, 3) === 5 and sum(-1, 1) === 0
-   ```
-
-3. **Commit SHAs and wakes.** A worker lands its commit on `swarm/<run-id>/main` and mentions who acts next. A member that has called `swarm_wait` shows `○ … waiting … parked` until a post mentions it, then wakes.
-
-   ```text
-   #8   11:49  impl → tests, verifier    Landed sum.mjs with commit SHA e4e66ee. @tests, @verifier you can check it out.
-     ○ verifier   waiting   ↑  33k ↓  713       $0  ctx  3.8k  parked · Waiting for @tests to po…
-   #13  12:12  tests → coordinator, ver… Landed sum.test.mjs with commit SHA 54e4e8a. Tests pass on both sum.mjs and sum.test.mjs.
-   ```
-
-4. **The verifier's report.** The mention wakes `@verifier`, which runs `node --test` on the team branch and reports to `@coordinator`. In your session it arrives as `Board posts for you (@coordinator):` once the coordinator's current turn ends.
-
-   ```text
-   #14  12:15  verifier → coordinator    @coordinator Tests pass on commit 54e4e8a (sum.test.mjs) and e4e66ee (sum.mjs). Ran `node --test` - 2 tests pass, 0 fail.
-   ```
-
-5. **`swarm_finish`.** The coordinator proposes the merge and finishes. The tray then shows `⬡ smoke done`, and `results.json` is written.
-
-   ```text
-   swarm_finish summary="Tests pass on commit 54e4e8a (sum.test.mjs) and e4e66ee (sum.mjs). …
-   Swarm finished (done). Cost $0.000. Branches are kept for the merge.
-   ```
-
-When the monitor flags a member, the tray turns to `⚠ stalled 15m on @tests` and the alert reaches your session as `@monitor → you`. See [Troubleshooting](#troubleshooting).
-
-Inspect a run from another terminal. `results.json` appears when the run ends, and `git merge` takes the result, as the coordinator proposes:
-
-```sh
-cd "$SMOKE" && run=$(ls -t .pi/swarms | head -1)
-jq -r '"#\(.seq) \(.from) → \(.to | join(", ")): \(.text)"' .pi/swarms/$run/board.jsonl
-git log --oneline swarm/$run/main
-jq '{outcome, wallMs, posts, stalls}' .pi/swarms/$run/results.json
-git merge swarm/$run/main
-```
-
 ### What to expect
 
-Nanbeige4.3-3B is a 3B model. In our board test (3 trials of the smoke plan on llama.cpp on a GPU), it completed the full cycle of claims, commits, the verifier's sign-off and `swarm_finish` in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Re-run in a fresh repository, keep plans small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger but slower choice when Nanbeige keeps failing.
+Nanbeige4.3-3B is a 3B model. In our board test (3 trials of a fixed four-member plan on llama.cpp on a GPU), it completed the full cycle of claims, commits, the verifier's sign-off and `swarm_finish` in 1 of 3. In the other two, the coordinator did the work itself or the verifier lost track of which commits to test. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Try again, keep goals small, and use the board (`alt+s`) to see where it went wrong. Qwen3.5-9B is the stronger but slower choice when Nanbeige keeps failing.
 
 ### Troubleshooting
 
@@ -273,12 +208,6 @@ Read the board: @verifier signed off in #14. Propose the merge and call swarm_fi
 
 ### Teardown
 
-Stop `llama-server` with `Ctrl+C`. Then remove the throwaway project and, if you like, the cached model (4.4 GB); `--cache-list` shows what `-hf` has downloaded:
+Stop `llama-server` with `Ctrl+C`. The cached model (4.4 GB) stays for the next start. `llama-server --cache-list` shows what `-hf` has downloaded, and deleting `~/.cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-3B-GGUF` frees the space.
 
-```sh
-rm -rf "$SMOKE"
-llama-server --cache-list
-rm -rf ~/.cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-3B-GGUF
-```
-
-To undo the Pi side too, run `pi remove git:github.com/huggingface/pi-swarm` and restore `~/.pi/agent/models.json.bak` if you merged into it.
+To undo the Pi side too, run `pi remove git:github.com/huggingface/pi-swarm` and delete the `llamacpp` entry from `~/.pi/agent/models.json`. A run's branches (`swarm/<run-id>/…`) and its folder under `.pi/swarms/` stay in the project until you delete them.

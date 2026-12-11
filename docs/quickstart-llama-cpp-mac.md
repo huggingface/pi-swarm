@@ -25,7 +25,7 @@ The first start downloads the model (4.4 GB). The server is ready when it prints
 
 ## 3. Connect Pi
 
-Save this as `~/.pi/agent/models.json`. If you already have that file, add the `llamacpp` entry to its `providers`.
+Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with:
 
 ```json
 {
@@ -47,26 +47,23 @@ Save this as `~/.pi/agent/models.json`. If you already have that file, add the `
 }
 ```
 
+If the file already exists, add the `llamacpp` entry under its `providers` instead.
+
 ## 4. Run a swarm
 
-Start Pi in a new, empty repository:
+In any git repository with at least one commit, start Pi on the model:
 
 ```sh
-mkdir hello-swarm && cd hello-swarm && git init -q && git commit -q --allow-empty -m init
 pi --provider llamacpp --model nanbeige4.3-3b
 ```
 
-Then ask for a team in Pi:
+Then type:
 
 ```text
 /swarm Two workers each commit one file to the team branch, using relative paths: hello.txt containing hello, and world.txt containing world. A verifier then checks both files on the team branch. Finish only after the verifier reports.
 ```
 
-Pi proposes a team and asks `Start swarm …?`; press `Enter` to start. The tray above the editor tracks each member, and `alt+s` opens the board. Each worker posts a claim, commits its file on its own branch and lands it on the team branch, `swarm/<run-id>/main`. The verifier reports to the coordinator, and the coordinator calls `swarm_finish`. The files are then on the team branch, ready to merge:
-
-```sh
-git log --oneline --all
-```
+Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the two files are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
 
 ## More detail
 
@@ -75,5 +72,5 @@ The [llama.cpp guide](llama-cpp.md#local-llamacpp-on-a-32-gb-mac) explains the m
 - [installing Homebrew, Node and Pi from a clean Mac](llama-cpp.md#install-the-tools-), including behind an npm mirror that refuses new releases;
 - [checking the server](llama-cpp.md#check-the-server) and its tool calls with `curl`;
 - [Qwen3.5-9B](llama-cpp.md#serve-the-model), a stronger but slower fallback;
-- a repeatable [smoke test](llama-cpp.md#smoke-test) and [what to expect](llama-cpp.md#what-to-expect) from a 3B model;
+- [what to expect](llama-cpp.md#what-to-expect) from a 3B model;
 - [troubleshooting](llama-cpp.md#troubleshooting) and [teardown](llama-cpp.md#teardown).

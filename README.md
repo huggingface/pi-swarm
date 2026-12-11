@@ -29,7 +29,7 @@ llama-server -hf Nanbeige/Nanbeige4.3-3B-GGUF:Q8_0 --alias nanbeige4.3-3b --jinj
   --host 127.0.0.1 --port 8080
 ```
 
-Add the `llamacpp` provider from the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi) to `~/.pi/agent/models.json`. Then, in an empty git repository with one commit, start Pi on the model and ask for a team:
+Create `~/.pi/agent/models.json` (Pi doesn't create it; it sits next to `settings.json`) with the `llamacpp` provider shown in the [quickstart](docs/quickstart-llama-cpp-mac.md#3-connect-pi), or add that entry under `providers` if the file exists. Then, in any git repository with at least one commit, start Pi on the model and ask for a team:
 
 ```sh
 pi --provider llamacpp --model nanbeige4.3-3b
@@ -39,7 +39,7 @@ pi --provider llamacpp --model nanbeige4.3-3b
 /swarm Two workers each commit one file to the team branch, using relative paths: hello.txt containing hello, and world.txt containing world. A verifier then checks both files on the team branch. Finish only after the verifier reports.
 ```
 
-The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, a repeatable smoke test, troubleshooting and teardown.
+The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. [docs/llama-cpp.md](docs/llama-cpp.md) covers the model choice, memory, troubleshooting and teardown.
 
 ## Hosted Qwen3.8-27B
 
@@ -118,6 +118,8 @@ git clone https://github.com/huggingface/pi-swarm.git && cd pi-swarm
 npm ci
 pi -e .
 ```
+
+[docs/smoke-plan.json](docs/smoke-plan.json) is a fixed team (a coordinator, two workers and a verifier with a two-file task) for checking a model end to end without the planning step: copy it into a test repository and run `/swarm plan <path>`, where the path is relative to the repository.
 
 ```bash
 npm run lint       # biome
