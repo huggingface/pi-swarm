@@ -3,13 +3,32 @@
 // the verifier's mention wakes the coordinator, and swarm_finish writes results.json.
 // Every model call goes to a scripted stub on localhost.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type Script, StubModel, stubAgentEnv } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+
+/** `npm i -g` layout: <prefix>/bin/pi -> ../lib/node_modules/<pkg>/dist/bundle/cli.js, run by its shebang. */
+function globalPi(): string {
+	const prefix = mkdtempSync(join(tmpdir(), "swarm-e2e-prefix-"));
+	const pkg = join(prefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent");
+	mkdirSync(dirname(pkg), { recursive: true });
+	symlinkSync(resolve("node_modules/@earendil-works/pi-coding-agent"), pkg);
+	mkdirSync(join(prefix, "bin"));
+	const bin = join(prefix, "bin", "pi");
+	symlinkSync("../lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", bin);
+	return bin;
+}
+
+// Pi is launched both as `node cli.js` and as a globally installed `pi`, whose argv[1] is the
+// bin/pi symlink; the members it spawns must start either way.
+const LAUNCHES: [string, () => { command: string; args: string[] }][] = [
+	["node cli.js", () => ({ command: process.execPath, args: [CLI] })],
+	["global bin/pi symlink", () => ({ command: globalPi(), args: [] })],
+];
 
 const script: Script = (r) => {
 	if (r.member === "coordinator") {
@@ -48,7 +67,7 @@ const script: Script = (r) => {
 	return { tool: "swarm_wait" };
 };
 
-describe("end to end in real Pi", () => {
+describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 	it("plans, approves, hands off, wakes the coordinator and finishes", async () => {
 		const stub = new StubModel(script);
 		const url = await stub.start();
@@ -67,10 +86,11 @@ describe("end to end in real Pi", () => {
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
 
+		const pi = launch();
 		const child = spawn(
-			process.execPath,
+			pi.command,
 			[
-				CLI,
+				...pi.args,
 				"--mode",
 				"rpc",
 				"--no-session",
