@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -30,7 +30,12 @@ interface Tool {
 // A swarm that only replays fixtures, standing in for the controller.
 function fakeFactory(
 	log: string[],
-	seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void; leftMs?: number } = {},
+	seen: {
+		opts?: Parameters<SwarmFactory>[0];
+		endOnItsOwn?: () => void;
+		leftMs?: number;
+		refusal?: { refused: string; endTurn?: boolean };
+	} = {},
 ): SwarmFactory {
 	return (opts) => {
 		seen.opts = opts;
@@ -53,6 +58,7 @@ function fakeFactory(
 			},
 			// A timed run (seen.leftMs) refuses to finish without a blocker, as the controller does.
 			finish: async (summary, blocker) => {
+				if (seen.refusal && !blocker) return seen.refusal;
 				if (seen.leftMs !== undefined && !blocker) return { refused: "swarm_finish refused: keep going" };
 				log.push(`finish ${summary}${blocker ? ` (blocker: ${blocker})` : ""}`);
 				f.stop();
@@ -116,7 +122,7 @@ function fakePi() {
 	const entries: string[] = [];
 	// The coordinator's session entries, as Pi's sessionManager returns them.
 	const session: { type: string; usage?: unknown; message?: unknown }[] = [];
-	const seen: { opts?: Parameters<SwarmFactory>[0]; endOnItsOwn?: () => void; leftMs?: number } = {};
+	const seen: NonNullable<Parameters<typeof fakeFactory>[1]> = {};
 	const pi = {
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -144,9 +150,19 @@ function fakePi() {
 	const notes: string[] = [];
 	const selects: string[][] = [];
 	let selectAnswer = (choices: string[]) => choices[0];
+	// A git repository with a commit, as /swarm needs (see the tests for the cases without one).
+	const cwd = mkdtempSync(join(tmpdir(), "swarm-ext-"));
+	execFileSync("git", ["init", "-q"], { cwd });
+	execFileSync(
+		"git",
+		["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"],
+		{
+			cwd,
+		},
+	);
 	const ctx = {
 		hasUI: true,
-		cwd: mkdtempSync(join(tmpdir(), "swarm-ext-")),
+		cwd,
 		sessionManager: { getEntries: () => session },
 		model: {
 			id: "Qwen/Qwen3.8-27B:wafer",
@@ -468,4 +484,136 @@ describe("loads in real Pi", () => {
 		child.kill("SIGTERM");
 		expect(names).toContain("swarm");
 	}, 40_000);
+});
+
+describe("finishing and planning", () => {
+	const mention = (seq: number, text: string): BoardEntry => ({
+		seq,
+		ts: 0,
+		from: "verifier",
+		to: ["coordinator"],
+		kind: "message",
+		text,
+	});
+	const posts = (f: ReturnType<typeof fakePi>) =>
+		f.messages.filter((m) => String(m.content).startsWith("Board posts for you"));
+
+	it("posts that arrive during the turn that finishes the swarm are dropped, not delivered after it", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.seen.opts!.onCoordinatorMention!([mention(9, "@coordinator signed off")], { triggerTurn: false });
+		await f.tool("swarm_finish", { summary: "merged" });
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(posts(f)).toEqual([]);
+	});
+
+	it("posts that arrive mid-turn while the swarm runs are delivered when the turn settles", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.seen.opts!.onCoordinatorMention!([mention(9, "@coordinator first")], { triggerTurn: false });
+		f.seen.opts!.onCoordinatorMention!([mention(10, "@coordinator second")], { triggerTurn: false });
+		expect(posts(f)).toEqual([]);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(posts(f)).toHaveLength(1);
+		expect(posts(f)[0]?.content).toMatch(/first[\s\S]*second/);
+	});
+
+	it("a refusal that cannot change within the turn ends it", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.seen.refusal = { refused: "swarm_finish refused again", endTurn: true };
+		const r = (await f.tool("swarm_finish", { summary: "done" })) as { terminate?: boolean };
+		expect(r.terminate).toBe(true);
+	});
+
+	it("a planning turn without swarm_plan is nudged once, then the user is told", async () => {
+		const f = fakePi();
+		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(2);
+		expect(f.userMessages[1]).toMatch(/call the swarm_plan tool now/);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(2);
+		expect(f.notes.at(-1)).toMatch(/did not propose a plan \(no swarm_plan call\).*\/swarm Build gguf-peek again/);
+		// Later turns are left alone.
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.notes.filter((n) => n.includes("did not propose a plan"))).toHaveLength(1);
+	});
+
+	it("a planning turn that calls swarm_plan is not nudged", async () => {
+		const f = fakePi();
+		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+		await f.swarmPlan();
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(1);
+		expect(f.notes.some((n) => n.includes("did not propose a plan"))).toBe(false);
+	});
+
+	it("/swarm plan without a file shows its usage", async () => {
+		const f = fakePi();
+		await f.commands.get("swarm")?.handler("plan", f.ctx);
+		await f.commands.get("swarm")?.handler("plan   ", f.ctx);
+		expect(f.notes).toHaveLength(2);
+		expect(f.notes[0]).toMatch(/^Usage: \/swarm plan <file>/);
+	});
+
+	it("absolute paths into the repository in briefs become repo-relative", async () => {
+		const f = fakePi();
+		const root = realpathSync(f.ctx.cwd);
+		await f.tool("swarm_plan", {
+			id: "hello",
+			goal: "hello",
+			members: [
+				{ id: "worker-1", role: "worker", brief: `Create ${root}/hello.txt with one line` },
+				{ id: "verifier", role: "verifier", brief: "Check hello.txt" },
+			],
+		});
+		const started = f.seen.opts!.plan.members.find((m) => m.id === "worker-1")!;
+		expect(started.brief).toBe("Create hello.txt with one line");
+		expect(f.notes.some((n) => n.includes("Rewrote absolute paths") && n.includes("@worker-1"))).toBe(true);
+	});
+});
+
+describe("swarms outside a git repository", () => {
+	const notRepo = () => mkdtempSync(join(tmpdir(), "swarm-norepo-"));
+	const unborn = () => {
+		const dir = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
+		execFileSync("git", ["init", "-q"], { cwd: dir });
+		return dir;
+	};
+
+	for (const [name, make] of [
+		["a folder outside any repository", notRepo],
+		["a repository with no commits", unborn],
+	] as const) {
+		it(`in ${name}, members get subfolders and the card says so`, async () => {
+			const f = fakePi();
+			f.ctx.cwd = make();
+			await f.commands.get("swarm")?.handler("Write a haiku", f.ctx);
+			expect(f.userMessages[0]).toMatch(/not a git repository: each member will work in a subfolder/);
+			await f.swarmPlan();
+			const plan = f.seen.opts!.plan;
+			expect(plan.noGit).toBe(true);
+			expect(
+				new Set(
+					plan.members.filter((m) => m.role !== "coordinator" && m.role !== "monitor").map((m) => m.workspace.kind),
+				),
+			).toEqual(new Set(["folder"]));
+			expect(f.messages[0]?.content).toContain("No git repo: members work in their own subfolders");
+			expect(f.selects[0]?.some((c) => /worktree|shared checkout/.test(c))).toBe(false);
+		});
+	}
+
+	it("in a repository with a commit, members get worktrees as before", async () => {
+		const f = fakePi();
+		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+		expect(f.userMessages[0]).not.toMatch(/not a git repository/);
+		await f.swarmPlan();
+		const plan = f.seen.opts!.plan;
+		expect(plan.noGit).toBeUndefined();
+		expect(plan.members.filter((m) => m.role === "worker").every((m) => m.workspace.kind === "worktree")).toBe(true);
+		expect(f.messages[0]?.content).not.toContain("No git repo");
+	});
 });

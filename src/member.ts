@@ -2,6 +2,8 @@
 // It gives the member three board tools, all served by the controller over a Unix socket:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BoardClient } from "./board/socket.ts";
@@ -47,12 +49,35 @@ export const formatPage = (page: BoardPage): string =>
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
 
+const inside = (dir: string, abs: string) => {
+	const rel = relative(dir, abs);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+};
+
+/**
+ * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
+ * change files only in their own workspace (cwd: a worktree, or the checkout a shared member works
+ * in) and in the temp directory. A brief that names an absolute path into the user's checkout
+ * would otherwise send a worker's writes there, outside its worktree and its branch.
+ */
+export function outsideWorkspace(path: string, cwd: string, tmp = tmpdir()): string | undefined {
+	const abs = resolve(cwd, path);
+	if (inside(cwd, abs) || inside(tmp, abs)) return undefined;
+	return `${path} is outside your workspace (${cwd}), so it would not be on your branch. Name files by their path relative to your workspace, e.g. ${relative(cwd, abs).split("/").at(-1) ?? "file.txt"}: your workspace is your own checkout of the repository.`;
+}
+
 export default function memberExtension(pi: ExtensionAPI): void {
 	const socket = process.env[ENV.socket];
 	const member = process.env[ENV.member];
 	if (!socket || !member) return;
 	const board = new BoardClient(socket, member);
 	pi.on("session_shutdown", () => board.close());
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "write" && event.toolName !== "edit") return;
+		const path = (event.input as { path?: unknown }).path;
+		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd()) : undefined;
+		return why ? { block: true, reason: why } : undefined;
+	});
 	const tools = readTools();
 	const texts = (name: BoardTool, base: ToolText) => {
 		const t = toolText(tools, name, base);

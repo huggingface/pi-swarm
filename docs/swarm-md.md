@@ -29,6 +29,8 @@ Each `## name` heading starts a section. Text before the first heading is a comm
 | `final`                                                      | Posted to everyone when a timed run ends; members then get `finalMinutes` to land work                                |
 | `tool: post_message`, `tool: read_board`, `tool: swarm_wait` | The tool's description; optional `### snippet` (its line in the tool list) and `### guidelines` (one bullet per line) |
 
+Outside a git repository with a commit, members work in subfolders of their own, with no branches. There, a section's `(no git)` variant, such as `## team (no git)`, replaces the section; the bundled file has one for each section that mentions branches or commits. A project that overrides a section for git repositories can override its variant the same way.
+
 A member's prompt is `team`, `board` and its `role:` section, in that order, appended to Pi's system prompt. Tool sections apply to members' tools; the coordinator's tools keep their built-in text.
 
 Placeholders, written `{{name}}`:
@@ -59,6 +61,8 @@ The board's limits live in the policy (`.pi/swarm.json`) next to the run's timin
 ```
 
 With `timeLimitMinutes`, the work is not done while time remains. The coordinator's prompt states the minutes left (`{{finish}}`), and so do the board posts that wake it. `swarm_finish` is refused until the last `warnMinutes`: the refusal carries the `keep-going` section. The coordinator can finish earlier only by naming a blocker that stops all useful work (`swarm_finish`'s `blocker`); the blocker goes on the board and into `results.json` (`earlyFinish`). Without a time limit, `{{finish}}` is the old rule: finish once the verifier has signed off.
+
+In any run, `swarm_finish` is also refused while the work is not done: while a member's turn is in progress, while no member commit is on the team branch, or while the verifier has not reported since the last commit. In subfolder mode it is refused while a worker's folder is empty or it has not handed off (a `result`, or a post to the verifier), or while the verifier has not reported since the last handoff. The refusal lists what is missing. The same refusal twice in one coordinator turn ends the turn, and the coordinator is woken when every member has ended its turn. A `blocker` overrides these checks too, and `earlyFinish.unmet` records what was missing. Only one `swarm_finish` is accepted. It gives members' turns in progress up to 10 seconds to end before it stops them.
 
 `post_message` refuses a post over `maxLen`, a second post within `minPostGapS` seconds, or a post past `maxPosts`. It returns a tool error that says what to do, for example `Post not sent: wait 3s; the board allows one post every 5s per member.` `wake` sets who a post wakes: `mention` (the default) wakes the members it @mentions, `thread` also wakes everyone in the thread of the post it replies to (`ref`), and `channel` wakes every member.
 

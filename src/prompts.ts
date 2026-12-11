@@ -26,6 +26,11 @@ export const SECTIONS = [
 	"final",
 ] as const;
 export type Section = (typeof SECTIONS)[number];
+/**
+ * A section's variant for a folder that is not a git repository with a commit, where members share
+ * the folder and there is no team branch: `## team (no git)` replaces `## team` there.
+ */
+export const NO_GIT = " (no git)";
 export const TOOLS = ["post_message", "read_board", "swarm_wait"] as const;
 export type BoardTool = (typeof TOOLS)[number];
 
@@ -56,7 +61,7 @@ export interface ToolText {
 }
 
 export interface SwarmPrompts {
-	sections: Partial<Record<Section, string>>;
+	sections: Partial<Record<Section | `${Section}${typeof NO_GIT}`, string>>;
 	tools: Partial<Record<BoardTool, ToolText>>;
 	/** Files merged over the bundled default, in order. */
 	sources: string[];
@@ -93,7 +98,7 @@ export function parseSwarmMd(text: string, source = "SWARM.md"): Pick<SwarmPromp
 			}
 			if (!t.description) throw new Error(`${source}: ${name} needs a description`);
 			tools[tool] = t;
-		} else if ((SECTIONS as readonly string[]).includes(name)) {
+		} else if ((SECTIONS as readonly string[]).includes(name.replace(NO_GIT, ""))) {
 			sections[name as Section] = body;
 		} else {
 			throw new Error(`${source}: unknown section "## ${name}" (sections: ${SECTIONS.join(", ")}, tool: <name>)`);
@@ -157,6 +162,16 @@ export function render(template: string, vars: Vars): string {
 		if (v === undefined) throw new Error(`SWARM.md: no value for {{${k}}} here`);
 		return String(v);
 	});
+}
+
+/** The prompts for a folder without git: each `(no git)` variant replaces its section. */
+export function withoutGit(p: SwarmPrompts): SwarmPrompts {
+	const sections = { ...p.sections };
+	for (const name of SECTIONS) {
+		const variant = p.sections[`${name}${NO_GIT}`];
+		if (variant !== undefined) sections[name] = variant;
+	}
+	return { ...p, sections };
 }
 
 /** A rendered section, or undefined when it is switched off. */

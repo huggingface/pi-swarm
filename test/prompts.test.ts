@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { LocalBoard } from "../src/board/store.ts";
 import { memberPrompt, promptVars } from "../src/controller/controller.ts";
-import { toolText } from "../src/member.ts";
-import { buildPlan } from "../src/plan.ts";
-import { loadPrompts, parseSwarmMd, render, SECTIONS, section, TOOLS } from "../src/prompts.ts";
+import { outsideWorkspace, toolText } from "../src/member.ts";
+import { buildPlan, planningPrompt, relativeBriefs } from "../src/plan.ts";
+import { loadPrompts, NO_GIT, parseSwarmMd, render, SECTIONS, section, TOOLS, withoutGit } from "../src/prompts.ts";
 import type { HostedModel } from "../src/types.ts";
 
 const MODEL: HostedModel = {
@@ -36,7 +36,7 @@ const dir = () => mkdtempSync(join(tmpdir(), "swarm-md-"));
 describe("SWARM.md", () => {
 	it("bundles every section and tool text, with known placeholders only", () => {
 		const p = loadPrompts(dir(), {});
-		expect(Object.keys(p.sections).sort()).toEqual([...SECTIONS].sort());
+		expect(Object.keys(p.sections).sort()).toEqual([...SECTIONS, ...SECTIONS.map((s) => `${s}${NO_GIT}`)].sort());
 		expect(Object.keys(p.tools).sort()).toEqual([...TOOLS].sort());
 		expect(p.sources).toHaveLength(1);
 		expect(p.hash).toMatch(/^[0-9a-f]{8}$/);
@@ -184,5 +184,101 @@ describe("board rules", () => {
 		const all = c.postSync("worker-1", { text: "landed wc at abc123" });
 		expect(all.to).toEqual([]);
 		expect(all.wake?.sort()).toEqual(["coordinator", "verifier", "worker-2"]);
+	});
+});
+
+describe("repo-relative paths", () => {
+	const model = {
+		provider: "p",
+		model: "m",
+		route: "p",
+		contextWindow: 0,
+		maxOutputTokens: 0,
+		price: { input: 0, output: 0 },
+	};
+	const input = (brief: string) => ({
+		id: "t",
+		goal: "g",
+		members: [
+			{ id: "worker-1", role: "worker" as const, brief },
+			{ id: "verifier", role: "verifier" as const, brief: "Check src/app.py" },
+		],
+	});
+
+	it("rewrites absolute paths into the repository, and leaves others alone", () => {
+		const { plan, changed } = relativeBriefs(
+			buildPlan(
+				input("Edit /work/app/src/app.py and /work/app/README.md; files in /work/app; see /work/app-docs/x"),
+				model,
+			),
+			"/work/app/",
+		);
+		expect(changed).toEqual(["worker-1"]);
+		expect(plan.members.find((m) => m.id === "worker-1")!.brief).toBe(
+			"Edit src/app.py and README.md; files in the repository root; see /work/app-docs/x",
+		);
+		const same = buildPlan(input("Edit src/app.py"), model);
+		expect(relativeBriefs(same, "/work/app")).toEqual({ plan: same, changed: [] });
+	});
+
+	it("tells the planner and the coordinator to name files repo-relative", () => {
+		expect(planningPrompt("g")).toMatch(/relative to the repository root.*never by absolute path/);
+		expect(loadPrompts(dir(), {}).sections["role: coordinator"]).toMatch(/relative to the repository root/);
+	});
+
+	it("a member writes only inside its workspace and the temp directory", () => {
+		expect(outsideWorkspace("src/a.py", "/wt/worker-1", "/tmp")).toBeUndefined();
+		expect(outsideWorkspace("/wt/worker-1/src/a.py", "/wt/worker-1", "/tmp")).toBeUndefined();
+		expect(outsideWorkspace("/tmp/scratch.txt", "/wt/worker-1", "/tmp")).toBeUndefined();
+		expect(outsideWorkspace("/repo/hello.txt", "/wt/worker-1", "/tmp")).toMatch(
+			/outside your workspace \(\/wt\/worker-1\)/,
+		);
+		expect(outsideWorkspace("../../repo/x", "/wt/worker-1", "/tmp")).toMatch(/outside your workspace/);
+		expect(outsideWorkspace("/wt/worker-10/a", "/wt/worker-1", "/tmp")).toMatch(/outside your workspace/);
+	});
+});
+
+describe("subfolder mode prompts", () => {
+	const model = {
+		provider: "p",
+		model: "m",
+		route: "p",
+		contextWindow: 0,
+		maxOutputTokens: 0,
+		price: { input: 0, output: 0 },
+	};
+	const input = {
+		id: "t",
+		goal: "g",
+		members: [
+			{ id: "worker-1", role: "worker" as const, brief: "Write notes.md", workspace: "worktree" as const },
+			{ id: "verifier", role: "verifier" as const, brief: "Check notes.md" },
+		],
+	};
+
+	it("without git, every member gets a folder of its own, whatever the plan asked for", () => {
+		const plan = buildPlan(input, model, { git: false });
+		expect(plan.noGit).toBe(true);
+		expect(plan.members.filter((m) => m.role === "worker" || m.role === "verifier").map((m) => m.workspace)).toEqual([
+			{ kind: "folder" },
+			{ kind: "folder" },
+		]);
+		expect(plan.members[0]!.brief).not.toMatch(/merge/);
+		expect(buildPlan(input, model).noGit).toBeUndefined();
+		expect(buildPlan(input, model).members.find((m) => m.id === "worker-1")!.workspace.kind).toBe("worktree");
+	});
+
+	it("tells members to write in their own folder, and never to commit or push", () => {
+		const plan = buildPlan(input, model, { git: false });
+		const p = loadPrompts(dir(), {});
+		for (const id of ["worker-1", "verifier"]) {
+			const m = plan.members.find((x) => x.id === id)!;
+			const text = memberPrompt(plan, m, "/proj/.pi/swarms/run/folders/" + id, p, "swarm/run/main", true);
+			expect(text).toContain(`your own folder at /proj/.pi/swarms/run/folders/${id}`);
+			expect(text).not.toMatch(/git (push|rebase|commit|checkout)|commit SHA|swarm\/run\/main/);
+		}
+		const coordinator = withoutGit(p).sections["role: coordinator"]!;
+		expect(coordinator).not.toMatch(/git (push|rebase|commit|checkout|log)|\{\{branch\}\}/);
+		expect(planningPrompt("g", { git: false })).toMatch(/not a git repository: each member will work in a subfolder/);
 	});
 });

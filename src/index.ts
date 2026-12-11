@@ -10,9 +10,17 @@ import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, Markdown, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
+import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { formatEntry, formatPage } from "./member.ts";
-import { buildPlan, hostedModelFrom, type PlanInput, planningPrompt, type SessionModel } from "./plan.ts";
+import {
+	buildPlan,
+	hostedModelFrom,
+	type PlanInput,
+	planningPrompt,
+	relativeBriefs,
+	type SessionModel,
+} from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
 import {
@@ -69,7 +77,10 @@ export interface LiveSwarm extends SwarmSource {
 	start(): Promise<void>;
 	stop(): Promise<{ totals: Usage; outcome: string }>;
 	/** Ends the run, or refuses (a timed run before its time warning, with no blocker given). */
-	finish(summary: string, blocker?: string): Promise<{ totals: Usage; outcome: string } | { refused: string }>;
+	finish(
+		summary: string,
+		blocker?: string,
+	): Promise<{ totals: Usage; outcome: string } | { refused: string; endTurn?: boolean }>;
 	/** Milliseconds left in a timed run; undefined without a time limit. */
 	timeLeftMs?(): number | undefined;
 	/** The coordinator's swarm_finish rule, with the time left in a timed run. */
@@ -202,6 +213,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
 		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
 		let usageTarget: LiveSwarm | undefined;
+		// Board posts for the coordinator that arrived during one of its turns, delivered when the turn
+		// settles, and only if the run is still going: a finished run's posts are dropped.
+		let heldPosts: BoardEntry[] = [];
+		// A planning turn started by /swarm <goal>: whether the model called swarm_plan, and whether it
+		// has been reminded once.
+		let planning: { goal: string; called: boolean; nudged: boolean } | undefined;
 
 		const source = (): SwarmSource => live ?? fixture;
 		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
@@ -298,8 +315,27 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
 		});
-		pi.on("agent_settled", () => {
+		pi.on("agent_settled", (event, ctx) => {
 			coordinatorActive = false;
+			const posts = heldPosts;
+			heldPosts = [];
+			if (posts.length && running()) sendPosts(posts, true);
+			if (planning) {
+				const p = planning;
+				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
+				else if (!p.nudged) {
+					p.nudged = true;
+					pi.sendUserMessage(
+						"You have not called swarm_plan, so no swarm exists yet and nothing is running. Do not describe a plan in text: call the swarm_plan tool now, once, with the id, the goal and every member.",
+					);
+				} else {
+					planning = undefined;
+					(ctx as ExtensionContext | undefined)?.ui?.notify(
+						`The model did not propose a plan (no swarm_plan call), so no swarm was started. Run /swarm ${p.goal} again, or try a stronger model.`,
+						"warning",
+					);
+				}
+			}
 			// The turn's entries are all in the session now: refresh a finished run's results.
 			usageTarget?.recordCoordinatorUsage(ZERO_USAGE);
 			usageTarget?.setCoordinatorBusy(false);
@@ -357,7 +393,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					continue;
 				}
-				if (choice === choices[2]) {
+				if (!plan.noGit && choice === choices[2]) {
 					plan = toggleWorkspaces(plan);
 					continue;
 				}
@@ -386,7 +422,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		// The controller decides whether a mention may start a coordinator turn (turn limit and budget);
 		// otherwise the posts join the session's current turn as follow-ups.
-		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
+		const sendPosts = (entries: BoardEntry[], triggerTurn: boolean) => {
 			const left = live?.timeLeftMs?.();
 			const clock = left === undefined ? "" : ` · about ${Math.round(left / 60_000)} minutes remain`;
 			pi.sendMessage(
@@ -395,8 +431,14 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					content: `Board posts for you (@coordinator)${clock}:\n\n${entries.map(formatEntry).join("\n\n")}`,
 					display: true,
 				},
-				opts.triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
+				triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
 			);
+		};
+		// Posts that arrive mid-turn wait for the turn to settle (see agent_settled), rather than being
+		// queued in Pi, which would deliver them even after swarm_finish ended the run in that turn.
+		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
+			if (coordinatorActive) heldPosts.push(...entries);
+			else sendPosts(entries, opts.triggerTurn);
 		};
 		const onAlert = (stall: StallReport, entry: BoardEntry) => {
 			pi.sendMessage({
@@ -406,6 +448,26 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			});
 			if (policy.stallTriage === "auto-open" && uiCtx?.hasUI) void openTriage(uiCtx);
 			void stall;
+		};
+
+		/** The plan with absolute paths into the repository rewritten as repo-relative ones. */
+		const repoRelative = async (plan: SwarmPlan, ctx: ExtensionContext): Promise<SwarmPlan> => {
+			const r = relativeBriefs(plan, (await repoRoot(ctx.cwd)) ?? ctx.cwd);
+			if (r.changed.length)
+				ctx.ui.notify(
+					`Rewrote absolute paths as repo-relative ones in the briefs of @${r.changed.join(", @")}: each member works in its own checkout.`,
+					"info",
+				);
+			return r.plan;
+		};
+
+		/**
+		 * Whether members can work in git worktrees here: the folder is in a git repository with a
+		 * commit to branch from. Elsewhere (no repository, or no commit yet) they share the folder.
+		 */
+		const gitReady = async (cwd: string): Promise<boolean> => {
+			const root = await repoRoot(cwd);
+			return root !== undefined && (await hasCommit(root));
 		};
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
@@ -465,7 +527,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					Type.Object({
 						id: Type.String({ description: "e.g. worker-1, verifier" }),
 						role: Type.Union([Type.Literal("worker"), Type.Literal("verifier")]),
-						brief: Type.String({ description: "Owner, files, success criteria, who to @mention when done" }),
+						brief: Type.String({
+							description:
+								"Owner, files (by path relative to the repository root, never absolute), success criteria, who to @mention when done",
+						}),
 						workspace: Type.Optional(
 							Type.Union([Type.Literal("worktree"), Type.Literal("shared"), Type.Literal("readonly")], {
 								description: "worktree (default for workers) or readonly (default for the verifier)",
@@ -477,8 +542,14 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			async execute(_id, params, _signal, _onUpdate, ctx) {
 				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
 				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
+				if (planning) planning.called = true;
 				if (!ctx.model) throw new Error("No model is selected");
-				const plan = buildPlan(params as PlanInput, hostedModelFrom(ctx.model as unknown as SessionModel));
+				const plan = await repoRelative(
+					buildPlan(params as PlanInput, hostedModelFrom(ctx.model as unknown as SessionModel), {
+						git: await gitReady(ctx.cwd),
+					}),
+					ctx,
+				);
 				const approved = await confirmPlan(plan, ctx);
 				if (!approved) {
 					return {
@@ -537,20 +608,20 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			name: "swarm_finish",
 			label: "Finish swarm",
 			description:
-				"End the swarm once the verifier has signed off: stops members, removes clean worktrees (branches stay) and writes results.json. In a timed run it is refused until the time warning, unless blocker names what stops all useful work.",
+				"End the swarm once members have landed their work and the verifier has signed off: stops members, removes clean worktrees (branches stay) and writes results.json. It is refused while that is not so (and in a timed run until the time warning), unless blocker names what stops all useful work. Call it once.",
 			defaultActive: false,
 			parameters: Type.Object({
 				summary: Type.String({ description: "What was done and which branches to merge" }),
 				blocker: Type.Optional(
 					Type.String({
 						description:
-							"Only in a timed run, to finish before the time warning: the blocker that stops all useful work",
+							"Only to finish before the work is done (or before a timed run's warning): the blocker that stops all useful work",
 					}),
 				),
 			}),
 			async execute(_id, params) {
 				const r = await needLive().finish(params.summary, params.blocker);
-				if ("refused" in r) return { content: text(r.refused), details: {} };
+				if ("refused" in r) return { content: text(r.refused), details: {}, ...(r.endTurn ? { terminate: true } : {}) };
 				refresh();
 				return {
 					content: text(
@@ -732,7 +803,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			);
 		};
 
-		const plan = (goal: string, ctx: ExtensionContext) => {
+		const plan = async (goal: string, ctx: ExtensionContext) => {
 			if (running()) {
 				ctx.ui.notify("A swarm is already running. Open it with /swarm board, or stop it with /swarm stop.", "warning");
 				return;
@@ -741,8 +812,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
 				return;
 			}
+			const git = await gitReady(ctx.cwd);
 			pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
-			pi.sendUserMessage(planningPrompt(goal));
+			planning = { goal, called: false, nudged: false };
+			pi.sendUserMessage(planningPrompt(goal, { git }));
 		};
 
 		/**
@@ -781,7 +854,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify(`Could not read plan ${file}: ${(err as Error).message}`, "warning");
 				return;
 			}
-			const approved = await confirmPlan(buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel)), ctx);
+			const approved = await confirmPlan(
+				await repoRelative(
+					buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), { git: await gitReady(ctx.cwd) }),
+					ctx,
+				),
+				ctx,
+			);
 			if (!approved) return;
 			try {
 				const started = await startLive(approved.plan, approved.cardId, ctx);
@@ -826,6 +905,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					case "stop":
 						return stop(rest, ctx);
 					case "plan":
+						if (!rest) {
+							ctx.ui.notify(
+								"Usage: /swarm plan <file> starts a saved plan, such as an earlier run's plan.json. To plan a new swarm, run /swarm <goal>.",
+								"info",
+							);
+							return;
+						}
 						return planFromFile(rest, ctx);
 					case "demo": {
 						const scene = (rest || "running") as Scene;
