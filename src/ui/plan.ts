@@ -6,7 +6,7 @@ import { fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
 import { routeLabel } from "./model.ts";
 
-/** The plan card's notice for a folder that is not a git repository with a commit. */
+/** The plan card's notice for a folder that is not in a git repository. */
 export const NO_GIT_NOTICE = "No git repo: members work in their own subfolders";
 
 export function workspaceLabel(m: PlanMember): string {

@@ -957,7 +957,7 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
-	it("in a repository with no commits, members work in their own folders and no branch is made", async () => {
+	it("a folder plan in a repository with no commits makes no branch", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
 		execFileSync("git", ["init", "-q"], { cwd });
 		const c = controller(cwd, {}, [], undefined, undefined, { plan: folderPlan() });
@@ -972,6 +972,91 @@ describe("SwarmController with real Pi children", () => {
 			await c.stop();
 		}
 	}, 90_000);
+
+	describe("in a repository with no commits", () => {
+		const git = (cwd: string, ...a: string[]) =>
+			execFileSync("git", a, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+		const fresh = (files: Record<string, string> = {}) => {
+			const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
+			git(cwd, "init", "-q");
+			for (const [path, text] of Object.entries(files)) {
+				mkdirSync(join(cwd, path, ".."), { recursive: true });
+				writeFileSync(join(cwd, path), text);
+			}
+			return cwd;
+		};
+		const refs = (cwd: string) => git(cwd, "for-each-ref", "--format=%(refname)").split("\n").filter(Boolean);
+
+		it("members get worktrees of the files, without ignored ones, and HEAD and the index stay as they were", async () => {
+			const cwd = fresh({
+				".gitignore": "secret.env\n",
+				"secret.env": "x\n",
+				"staged.txt": "s\n",
+				"src/loose.txt": "l\n",
+			});
+			git(cwd, "add", "staged.txt");
+			const index = readFileSync(join(cwd, ".git", "index"));
+			const c = controller(cwd);
+			try {
+				await c.start();
+				expect(c.board.entries.find((e) => e.text.startsWith("started"))?.text).toContain(
+					`worktrees swarm/${c.runId}/worker-1`,
+				);
+				for (const m of ["worker-1", "verifier"]) {
+					const wt = join(c.runDir, "worktrees", m);
+					expect(readFileSync(join(wt, "staged.txt"), "utf8")).toBe("s\n");
+					expect(readFileSync(join(wt, "src", "loose.txt"), "utf8")).toBe("l\n");
+					expect(existsSync(join(wt, ".gitignore"))).toBe(true);
+					expect(existsSync(join(wt, "secret.env"))).toBe(false);
+					expect(existsSync(join(wt, ".pi"))).toBe(false);
+				}
+				expect(git(join(c.runDir, "worktrees", "worker-1"), "rev-parse", "HEAD")).toBe(git(cwd, "rev-parse", c.branch));
+				expect(() => git(cwd, "rev-parse", "--verify", "-q", "HEAD")).toThrow();
+				expect(git(cwd, "symbolic-ref", "HEAD")).toMatch(/^refs\/heads\/(main|master)$/);
+				expect(readFileSync(join(cwd, ".git", "index")).equals(index)).toBe(true);
+				expect(refs(cwd).every((r) => r.startsWith(`refs/heads/swarm/${c.runId}/`))).toBe(true);
+				expect(refs(cwd)).toContain(`refs/heads/${c.branch}`);
+			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+
+		it("with no files, the base is an empty commit and the user's repository gets no index", async () => {
+			const cwd = fresh();
+			const c = controller(cwd);
+			try {
+				await c.start();
+				expect(git(cwd, "rev-parse", `${c.branch}^{tree}`)).toBe(git(cwd, "hash-object", "-t", "tree", "/dev/null"));
+				expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(true);
+				expect(existsSync(join(cwd, ".git", "index"))).toBe(false);
+				expect(() => git(cwd, "rev-parse", "--verify", "-q", "HEAD")).toThrow();
+			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+
+		it("with no user.name or user.email configured, the base commit is by pi-swarm", async () => {
+			const saved = { ...process.env };
+			const empty = join(mkdtempSync(join(tmpdir(), "swarm-gitconfig-")), "config");
+			writeFileSync(empty, "");
+			Object.assign(process.env, { GIT_CONFIG_GLOBAL: empty, GIT_CONFIG_NOSYSTEM: "1" });
+			for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"])
+				delete process.env[k];
+			const cwd = fresh({ "a.txt": "a\n" });
+			const c = controller(cwd);
+			try {
+				expect(() => git(cwd, "config", "user.name")).toThrow();
+				await c.start();
+				expect(git(cwd, "log", "-1", "--format=%an <%ae> / %cn <%ce>", c.branch)).toBe(
+					"pi-swarm <pi-swarm@localhost> / pi-swarm <pi-swarm@localhost>",
+				);
+				expect(existsSync(join(c.runDir, "worktrees", "worker-1", "a.txt"))).toBe(true);
+			} finally {
+				await c.stop();
+				process.env = saved;
+			}
+		}, 90_000);
+	});
 
 	it("posts for the coordinator that arrive in the turn that finishes the run are never delivered", async () => {
 		const cwd = repo();

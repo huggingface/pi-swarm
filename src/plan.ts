@@ -47,9 +47,9 @@ export function estimateCost(model: HostedModel, members: number): number {
 }
 
 /**
- * Bind a swarm_plan call to the session's model. With git false (the folder is not a git
- * repository with a commit) every member gets a subfolder of its own, whatever the plan asked for:
- * worktrees need a commit to branch from.
+ * Bind a swarm_plan call to the session's model. With git false (the folder is not in a git
+ * repository) every member gets a subfolder of its own, whatever the plan asked for: worktrees need
+ * a repository.
  */
 export function buildPlan(input: PlanInput, model: HostedModel, opts: { git?: boolean } = {}): SwarmPlan {
 	const git = opts.git ?? true;

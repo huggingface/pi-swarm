@@ -20,12 +20,26 @@ export async function repoRoot(cwd: string): Promise<string | undefined> {
 	}
 }
 
-/** Whether the repository has a commit to branch from (an unborn branch has none). */
-export async function hasCommit(root: string): Promise<boolean> {
-	return git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").then(
-		() => true,
-		() => false,
-	);
+/**
+ * A commit of the working tree, for a repository with no commits yet, so worktrees have a base.
+ * It is built in a private index (`indexFile`) and gets no ref: the user's HEAD, branch, index and
+ * config are untouched. Ignored files and the `exclude` globs are left out; an empty tree gives an
+ * empty commit. Without a configured identity, the commit is by pi-swarm.
+ */
+export async function snapshotCommit(root: string, indexFile: string, exclude: string[]): Promise<string> {
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: indexFile };
+	const configured = (key: string) => git(root, "config", key).then(Boolean, () => false);
+	if (!(await configured("user.name"))) {
+		env.GIT_AUTHOR_NAME ??= "pi-swarm";
+		env.GIT_COMMITTER_NAME ??= "pi-swarm";
+	}
+	if (!(await configured("user.email"))) {
+		env.GIT_AUTHOR_EMAIL ??= "pi-swarm@localhost";
+		env.GIT_COMMITTER_EMAIL ??= "pi-swarm@localhost";
+	}
+	const g = async (...args: string[]) => (await run("git", args, { cwd: root, env })).stdout.trim();
+	await g("add", "-A", "--", ".", ...exclude.map((p) => `:(exclude,glob)${p}`));
+	return g("commit-tree", await g("write-tree"), "-m", "pi-swarm base");
 }
 
 export interface Worktree {
@@ -36,17 +50,28 @@ export interface Worktree {
 	scratch?: boolean;
 }
 
-/** Add a worktree on a new branch from the current HEAD. Branch names are unique per run. */
-export async function addWorktree(root: string, runDir: string, member: string, branch: string): Promise<Worktree> {
+/** Add a worktree on a new branch from the run's base commit. Branch names are unique per run. */
+export async function addWorktree(
+	root: string,
+	runDir: string,
+	member: string,
+	branch: string,
+	base: string,
+): Promise<Worktree> {
 	const path = join(runDir, "worktrees", member);
-	await git(root, "worktree", "add", "-b", branch, path, "HEAD");
+	await git(root, "worktree", "add", "-b", branch, path, base);
 	return { member, branch, path };
 }
 
-/** A detached checkout of HEAD for a read-only member, so its commands never touch the user's checkout. */
-export async function addScratchWorktree(root: string, runDir: string, member: string): Promise<Worktree> {
+/** A detached checkout of the base commit for a read-only member, so its commands never touch the user's checkout. */
+export async function addScratchWorktree(
+	root: string,
+	runDir: string,
+	member: string,
+	base: string,
+): Promise<Worktree> {
 	const path = join(runDir, "worktrees", member);
-	await git(root, "worktree", "add", "--detach", path, "HEAD");
+	await git(root, "worktree", "add", "--detach", path, base);
 	return { member, branch: "", path, scratch: true };
 }
 

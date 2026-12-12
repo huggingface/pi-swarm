@@ -26,7 +26,15 @@ import {
 	ZERO_USAGE,
 } from "../types.ts";
 import { type Collected, collectFolder, folderState, hasFiles } from "./folders.ts";
-import { addScratchWorktree, addWorktree, cleanupWorktrees, git, repoRoot, type Worktree } from "./git.ts";
+import {
+	addScratchWorktree,
+	addWorktree,
+	cleanupWorktrees,
+	git,
+	repoRoot,
+	snapshotCommit,
+	type Worktree,
+} from "./git.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 
@@ -305,8 +313,8 @@ export class SwarmController implements SwarmSource {
 	/** The SWARM.md prompts; without git, their `(no git)` variants (set by start). */
 	prompts: SwarmPrompts;
 	/**
-	 * Subfolder mode: the folder is not a git repository with a commit (or the plan asked for
-	 * folders), so each member works in a folder of its own, with no team branch.
+	 * Subfolder mode: the folder is not in a git repository (or the plan asked for folders), so
+	 * each member works in a folder of its own, with no team branch.
 	 */
 	private noGit = false;
 	/** The team's shared branch: members land work on it, and it is what the run produces. */
@@ -463,14 +471,21 @@ export class SwarmController implements SwarmSource {
 		const plan = this.plan;
 		const root = await repoRoot(this.opts.cwd);
 		this.root = root ?? this.opts.cwd;
+		const folders = plan.members.some((m) => m.workspace.kind === "folder");
 		this.commit = root
 			? await git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => undefined)
 			: undefined;
+		// A repository with no commits yet: branch from a snapshot of the working tree instead.
+		if (root && !this.commit && !folders)
+			this.commit = await snapshotCommit(root, join(this.runDir, "base.index"), [
+				"**/.pi/swarms/**",
+				"**/swarm-output/**",
+			]);
 		if (!this.commit && plan.members.some((m) => m.workspace.kind === "worktree"))
-			throw new Error("Worktrees need a git repository with a commit; run /swarm inside one or use a shared checkout");
-		// Without a commit there is no team branch: members work in folders of their own (buildPlan
-		// gave them "folder" workspaces).
-		this.noGit = !this.commit || plan.members.some((m) => m.workspace.kind === "folder");
+			throw new Error("Worktrees need a git repository; run /swarm inside one or use a shared checkout");
+		// Outside a repository there is no team branch: members work in folders of their own
+		// (buildPlan gave them "folder" workspaces).
+		this.noGit = !this.commit || folders;
 		if (this.noGit) this.prompts = withoutGit(this.prompts);
 		if (root && this.commit) await git(root, "branch", this.branch, this.commit);
 		if (this.opts.policy.timeLimitMinutes) this.deadline = this.mono() + this.opts.policy.timeLimitMinutes * 60_000;
@@ -494,13 +509,13 @@ export class SwarmController implements SwarmSource {
 				let cwd = this.root;
 				let worktree: Worktree | undefined;
 				if (pm.workspace.kind === "worktree") {
-					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch!);
+					worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch!, this.commit!);
 					cwd = worktree.path;
 				} else if (pm.workspace.kind === "folder") {
 					cwd = this.folderOf(pm.id);
 					mkdirSync(cwd, { recursive: true });
 				} else if (pm.workspace.kind === "readonly" && this.commit) {
-					worktree = await addScratchWorktree(this.root, this.runDir, pm.id);
+					worktree = await addScratchWorktree(this.root, this.runDir, pm.id, this.commit);
 					cwd = worktree.path;
 				}
 				const m: Member = {

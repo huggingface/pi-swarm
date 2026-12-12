@@ -10,7 +10,7 @@ import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, Markdown, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
-import { hasCommit, repoRoot } from "./controller/git.ts";
+import { repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { formatEntry, formatPage } from "./member.ts";
 import {
@@ -452,13 +452,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		/**
-		 * Whether members can work in git worktrees here: the folder is in a git repository with a
-		 * commit to branch from. Elsewhere (no repository, or no commit yet) they share the folder.
+		 * Whether members can work in git worktrees here: the folder is in a git repository (with no
+		 * commits yet, they branch from a snapshot of the working tree). Elsewhere each member works
+		 * in a subfolder of its own.
 		 */
-		const gitReady = async (cwd: string): Promise<boolean> => {
-			const root = await repoRoot(cwd);
-			return root !== undefined && (await hasCommit(root));
-		};
+		const gitReady = async (cwd: string): Promise<boolean> => (await repoRoot(cwd)) !== undefined;
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
 		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
