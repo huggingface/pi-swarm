@@ -402,7 +402,7 @@ describe("SWARM.md: starting and finishing reliably", () => {
 	it("a post counts only when post_message says it was posted, matching the tool's real output", async () => {
 		for (const p of both())
 			expect(p.sections.board).toContain(
-				'A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message.',
+				'A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says: fix the message, or wait and post again, or keep working without posting.',
 			);
 		// The strings the prompt names are the ones the board and the tool produce.
 		const b = new LocalBoard(dir(), ["coordinator", "worker-1", "verifier"], Date.now, {
@@ -410,11 +410,14 @@ describe("SWARM.md: starting and finishing reliably", () => {
 			maxPosts: 1,
 			wake: ["mention"],
 		});
-		// A message to fix, and a refusal that is final: neither asks for a blind retry.
+		// The three refusals the prompt names: fix the message, wait and post again, or stop posting.
 		expect(() => b.checkRules("worker-1", "far too long")).toThrow(/^Post not sent: .*Shorten it and post again\.$/);
 		const e = b.postSync("worker-1", { text: "hi" });
 		expect(postedText(e)).toMatch(/^Posted #\d+/);
 		expect(() => b.checkRules("worker-1", "hi")).toThrow(/^Post not sent: .*Keep working without posting\.$/);
+		const gap = new LocalBoard(dir(), ["coordinator", "worker-1"], () => 1_000, { minPostGapS: 10, wake: ["mention"] });
+		gap.postSync("worker-1", { text: "handoff" });
+		expect(() => gap.checkRules("worker-1", "sign-off")).toThrow(/^Post not sent: wait 10s; /);
 	});
 
 	it("members read the board once more before swarm_wait", () => {

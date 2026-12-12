@@ -31,7 +31,7 @@ Communication:
 
 ## board
 
-The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message. Hand work off with a post that names the commit SHA and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is landed and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
+The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says: fix the message, or wait and post again, or keep working without posting. Hand work off with a post that names the commit SHA and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is landed and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
 
 ## role: coordinator
 
@@ -100,7 +100,7 @@ Communication:
 
 ## board (no git)
 
-The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message. Hand work off with a post that names the files in your folder and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is saved and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
+The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says: fix the message, or wait and post again, or keep working without posting. Hand work off with a post that names the files in your folder and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is saved and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
 
 ## role: coordinator (no git)
 
