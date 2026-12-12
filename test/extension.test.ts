@@ -580,8 +580,11 @@ describe("swarm workspaces with and without git", () => {
 			await f.swarmPlan();
 			const plan = f.seen.opts!.plan;
 			expect(plan.noGit).toBeUndefined();
+			expect(plan.snapshot).toBe(make ? true : undefined);
 			expect(plan.members.filter((m) => m.role === "worker").every((m) => m.workspace.kind === "worktree")).toBe(true);
 			expect(f.messages[0]?.content).not.toContain("No git repo");
+			expect(f.messages[0]?.content.includes("No commits yet: worktrees branch from a snapshot")).toBe(!!make);
+			expect(f.selects[0]?.includes("Use one shared checkout instead of worktrees")).toBe(!make);
 		});
 	}
 });

@@ -475,12 +475,18 @@ export class SwarmController implements SwarmSource {
 		this.commit = root
 			? await git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => undefined)
 			: undefined;
-		// A repository with no commits yet: branch from a snapshot of the working tree instead.
-		if (root && !this.commit && !folders)
+		// A repository with no commits yet: branch from a snapshot of the working tree instead. Only
+		// run files are left out: a project's own .pi/ (SWARM.md, settings) is in the snapshot, as it
+		// is in HEAD once committed. The user's checkout has no history to land work on, so buildPlan
+		// gave shared members worktrees.
+		if (root && !this.commit && !folders) {
+			if (plan.members.some((m) => m.workspace.kind === "shared"))
+				throw new Error("A shared checkout needs a commit to land on; give each editing member a worktree");
 			this.commit = await snapshotCommit(root, join(this.runDir, "base.index"), [
 				"**/.pi/swarms/**",
 				"**/swarm-output/**",
 			]);
+		}
 		if (!this.commit && plan.members.some((m) => m.workspace.kind === "worktree"))
 			throw new Error("Worktrees need a git repository; run /swarm inside one or use a shared checkout");
 		// Outside a repository there is no team branch: members work in folders of their own

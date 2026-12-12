@@ -170,6 +170,11 @@ export interface SwarmPlan {
 	 * copied into swarm-output/ at the end of the run.
 	 */
 	noGit?: boolean;
+	/**
+	 * The repository has no commits yet: worktrees branch from a snapshot of the working tree, and
+	 * every editing member gets one (there is no shared checkout to land work from).
+	 */
+	snapshot?: boolean;
 }
 
 export interface SwarmSnapshot {

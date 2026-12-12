@@ -20,24 +20,29 @@ export async function repoRoot(cwd: string): Promise<string | undefined> {
 	}
 }
 
+/** Whether the repository has a commit to branch from (an unborn branch has none). */
+export async function hasCommit(root: string): Promise<boolean> {
+	return git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").then(
+		() => true,
+		() => false,
+	);
+}
+
 /**
  * A commit of the working tree, for a repository with no commits yet, so worktrees have a base.
  * It is built in a private index (`indexFile`) and gets no ref: the user's HEAD, branch, index and
  * config are untouched. Ignored files and the `exclude` globs are left out; an empty tree gives an
- * empty commit. Without a configured identity, the commit is by pi-swarm.
+ * empty commit. Author and committer are whoever git resolves (`git var`); a role it cannot resolve
+ * is pi-swarm.
  */
 export async function snapshotCommit(root: string, indexFile: string, exclude: string[]): Promise<string> {
 	const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: indexFile };
-	const configured = (key: string) => git(root, "config", key).then(Boolean, () => false);
-	if (!(await configured("user.name"))) {
-		env.GIT_AUTHOR_NAME ??= "pi-swarm";
-		env.GIT_COMMITTER_NAME ??= "pi-swarm";
-	}
-	if (!(await configured("user.email"))) {
-		env.GIT_AUTHOR_EMAIL ??= "pi-swarm@localhost";
-		env.GIT_COMMITTER_EMAIL ??= "pi-swarm@localhost";
-	}
 	const g = async (...args: string[]) => (await run("git", args, { cwd: root, env })).stdout.trim();
+	for (const role of ["AUTHOR", "COMMITTER"]) {
+		if (await g("var", `GIT_${role}_IDENT`).then(Boolean, () => false)) continue;
+		env[`GIT_${role}_NAME`] = "pi-swarm";
+		env[`GIT_${role}_EMAIL`] = "pi-swarm@localhost";
+	}
 	await g("add", "-A", "--", ".", ...exclude.map((p) => `:(exclude,glob)${p}`));
 	return g("commit-tree", await g("write-tree"), "-m", "pi-swarm base");
 }
