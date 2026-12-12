@@ -31,7 +31,7 @@ Communication:
 
 ## board
 
-The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says and post again. Hand work off with a post that names the commit SHA and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is landed and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
+The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message. Hand work off with a post that names the commit SHA and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is landed and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
 
 ## role: coordinator
 
@@ -57,7 +57,7 @@ Read the board first; if you have not posted yet, claim your piece in one line, 
 
 ## wake: coordinator
 
-{{finish}} If a post above is @{{verifier}}'s sign-off on the latest commit of `{{branch}}`, call swarm_finish now. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.
+{{finish}} If a post above is @{{verifier}}'s sign-off on the latest commit of `{{branch}}`, {{finish_now}}. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.
 
 ## keep-going
 
@@ -100,7 +100,7 @@ Communication:
 
 ## board (no git)
 
-The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says and post again. Hand work off with a post that names the files in your folder and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is saved and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
+The board tools: post_message posts to everyone and wakes the members you @mention; read_board shows posts since your last read; swarm_wait parks you until someone mentions you. When you are woken, read the board first. A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message. Hand work off with a post that names the files in your folder and @mentions who acts next. Before swarm_wait, read the board once more and answer anything addressed to you. When your work is saved and posted, call swarm_wait as your only tool call. Do not poll the board in a loop.
 
 ## role: coordinator (no git)
 
@@ -126,7 +126,7 @@ Read the board first; if you have not posted yet, claim your piece in one line, 
 
 ## wake: coordinator (no git)
 
-{{finish}} If a post above is @{{verifier}}'s sign-off after the workers' last changes, call swarm_finish now. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.
+{{finish}} If a post above is @{{verifier}}'s sign-off after the workers' last changes, {{finish_now}}. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.
 
 ## keep-going (no git)
 

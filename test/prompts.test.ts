@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { LocalBoard } from "../src/board/store.ts";
-import { memberPrompt, promptVars } from "../src/controller/controller.ts";
+import { finishNow, memberPrompt, promptVars } from "../src/controller/controller.ts";
 import { outsideWorkspace, postedText, toolText } from "../src/member.ts";
 import { buildPlan, type PlanInput, planningPrompt, relativeBriefs } from "../src/plan.ts";
 import { loadPrompts, NO_GIT, parseSwarmMd, render, SECTIONS, section, TOOLS, withoutGit } from "../src/prompts.ts";
@@ -355,7 +355,12 @@ describe("SWARM.md: starting and finishing reliably", () => {
 
 	it("wake: coordinator states the finish rule and the next action, with and without git", () => {
 		const [git, noGit] = both();
-		const vars = { finish: "FINISH-RULE.", verifier: "checker", branch: "swarm/run/main" };
+		const vars = {
+			finish: "FINISH-RULE.",
+			finish_now: "call swarm_finish now",
+			verifier: "checker",
+			branch: "swarm/run/main",
+		};
 		expect(section(git, "wake: coordinator", vars)).toBe(
 			"FINISH-RULE. If a post above is @checker's sign-off on the latest commit of `swarm/run/main`, call swarm_finish now. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.",
 		);
@@ -365,6 +370,17 @@ describe("SWARM.md: starting and finishing reliably", () => {
 		);
 		expect(folder).toContain("If it lists failures, @mention their owner with them.");
 		expect(folder).not.toMatch(/commit|swarm\/run\/main/);
+	});
+
+	it("{{finish_now}} says to finish on a sign-off only inside a timed run's finish window", () => {
+		expect(finishNow()).toBe("call swarm_finish now");
+		expect(finishNow({ leftMs: 4 * 60_000, warnMinutes: 5 })).toBe("call swarm_finish now");
+		const early = finishNow({ leftMs: 12 * 60_000, warnMinutes: 5 });
+		expect(early).toMatch(/^do not call swarm_finish yet: .* finish in the last 5 minutes$/);
+		const p = loadPrompts(dir(), {});
+		expect(section(p, "wake: coordinator", { finish: "F.", finish_now: early, verifier: "v", branch: "b" })).toContain(
+			`sign-off on the latest commit of \`b\`, ${early}.`,
+		);
 	});
 
 	it("workers start now, stub what they need and land a first piece early", () => {
@@ -386,16 +402,19 @@ describe("SWARM.md: starting and finishing reliably", () => {
 	it("a post counts only when post_message says it was posted, matching the tool's real output", async () => {
 		for (const p of both())
 			expect(p.sections.board).toContain(
-				'A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says and post again.',
+				'A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", follow what it says; post again only if it asks you to fix the message.',
 			);
 		// The strings the prompt names are the ones the board and the tool produce.
 		const b = new LocalBoard(dir(), ["coordinator", "worker-1", "verifier"], Date.now, {
 			maxLen: 5,
+			maxPosts: 1,
 			wake: ["mention"],
 		});
-		expect(() => b.checkRules("worker-1", "far too long")).toThrow(/^Post not sent: /);
+		// A message to fix, and a refusal that is final: neither asks for a blind retry.
+		expect(() => b.checkRules("worker-1", "far too long")).toThrow(/^Post not sent: .*Shorten it and post again\.$/);
 		const e = b.postSync("worker-1", { text: "hi" });
 		expect(postedText(e)).toMatch(/^Posted #\d+/);
+		expect(() => b.checkRules("worker-1", "hi")).toThrow(/^Post not sent: .*Keep working without posting\.$/);
 	});
 
 	it("members read the board once more before swarm_wait", () => {
