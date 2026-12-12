@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { LocalBoard } from "../src/board/store.ts";
 import { memberPrompt, promptVars } from "../src/controller/controller.ts";
-import { outsideWorkspace, toolText } from "../src/member.ts";
-import { buildPlan, planningPrompt, relativeBriefs } from "../src/plan.ts";
+import { outsideWorkspace, postedText, toolText } from "../src/member.ts";
+import { buildPlan, type PlanInput, planningPrompt, relativeBriefs } from "../src/plan.ts";
 import { loadPrompts, NO_GIT, parseSwarmMd, render, SECTIONS, section, TOOLS, withoutGit } from "../src/prompts.ts";
 import type { HostedModel } from "../src/types.ts";
 
@@ -323,5 +323,85 @@ describe("subfolder mode prompts", () => {
 		const coordinator = withoutGit(p).sections["role: coordinator"]!;
 		expect(coordinator).not.toMatch(/git (push|rebase|commit|checkout|log)|\{\{branch\}\}/);
 		expect(planningPrompt("g", { git: false })).toMatch(/not a git repository: each member will work in a subfolder/);
+	});
+});
+
+describe("SWARM.md: starting and finishing reliably", () => {
+	const both = () => {
+		const p = loadPrompts(dir(), {});
+		return [p, withoutGit(p)] as const;
+	};
+
+	it("the planning prompt asks for one swarm_plan call, shows its arguments and bounds the look-around", () => {
+		for (const git of [true, false]) {
+			const text = planningPrompt("g", { git });
+			expect(text).toContain("Use at most 3 read or ls calls first");
+			expect(text).toContain("your reply must be one swarm_plan");
+			expect(text).toContain('no swarm exists until swarm_plan returns "Started swarm"');
+			// The example is a valid swarm_plan argument object.
+			const example = JSON.parse(/^Example arguments: (.+)$/m.exec(text)![1]!) as PlanInput;
+			expect(example.members.map((m) => m.role)).toEqual(["worker", "verifier"]);
+			expect(() => buildPlan(example, MODEL, { git })).not.toThrow();
+			if (!git) expect(JSON.stringify(example)).not.toMatch(/SHA|commit/);
+		}
+	});
+
+	it("the coordinator waits for members' posts instead of finishing at the start", () => {
+		for (const p of both())
+			expect(p.sections["role: coordinator"]).toContain(
+				"The members were briefed and are working now; while they work, you wait for their posts.",
+			);
+	});
+
+	it("wake: coordinator states the finish rule and the next action, with and without git", () => {
+		const [git, noGit] = both();
+		const vars = { finish: "FINISH-RULE.", verifier: "checker", branch: "swarm/run/main" };
+		expect(section(git, "wake: coordinator", vars)).toBe(
+			"FINISH-RULE. If a post above is @checker's sign-off on the latest commit of `swarm/run/main`, call swarm_finish now. If it lists failures, @mention their owner with them. Otherwise answer what is addressed to you, then end your turn.",
+		);
+		const folder = section(noGit, "wake: coordinator", vars)!;
+		expect(folder).toMatch(
+			/^FINISH-RULE\. If a post above is @checker's sign-off after the workers' last changes, call swarm_finish now\./,
+		);
+		expect(folder).toContain("If it lists failures, @mention their owner with them.");
+		expect(folder).not.toMatch(/commit|swarm\/run\/main/);
+	});
+
+	it("workers start now, stub what they need and land a first piece early", () => {
+		const [git, noGit] = both();
+		for (const p of [git, noGit]) {
+			expect(p.sections["role: worker"]).toContain(
+				"Start on your piece now; do not wait for teammates. If you need a teammate's part, stub it and say so on the board.",
+			);
+			expect(p.sections.wake).toContain("claim your piece in one line, then start on it in this same turn.");
+		}
+		expect(git.sections["role: worker"]).toContain(
+			"Land your first working piece as soon as you have one, then improve it.",
+		);
+		expect(noGit.sections["role: worker"]).toContain(
+			"Save your first working piece as soon as you have one, then improve it.",
+		);
+	});
+
+	it("a post counts only when post_message says it was posted, matching the tool's real output", async () => {
+		for (const p of both())
+			expect(p.sections.board).toContain(
+				'A post is sent only when post_message returns "Posted #N"; if it returns "Post not sent", do what it says and post again.',
+			);
+		// The strings the prompt names are the ones the board and the tool produce.
+		const b = new LocalBoard(dir(), ["coordinator", "worker-1", "verifier"], Date.now, {
+			maxLen: 5,
+			wake: ["mention"],
+		});
+		expect(() => b.checkRules("worker-1", "far too long")).toThrow(/^Post not sent: /);
+		const e = b.postSync("worker-1", { text: "hi" });
+		expect(postedText(e)).toMatch(/^Posted #\d+/);
+	});
+
+	it("members read the board once more before swarm_wait", () => {
+		for (const p of both())
+			expect(p.sections.board).toMatch(
+				/Before swarm_wait, read the board once more and answer anything addressed to you\. When your work is (landed|saved) and posted, call swarm_wait/,
+			);
 	});
 });

@@ -774,8 +774,8 @@ export class SwarmController implements SwarmSource {
 		return entry;
 	}
 
-	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
-	coordinatorPrompt(): string {
+	/** The coordinator's placeholder values, with the run's live finish rule. */
+	private coordinatorVars(): Vars {
 		const pm = this.plan.members.find((m) => m.role === "coordinator") ?? {
 			id: "coordinator",
 			role: "coordinator" as const,
@@ -783,7 +783,20 @@ export class SwarmController implements SwarmSource {
 			brief: "",
 		};
 		const vars = promptVars(this.plan, pm, this.root || this.opts.cwd, this.branch, this.noGit, this.root);
-		return memberSystemPrompt(this.prompts, "coordinator", { ...vars, finish: this.finishRule() });
+		return { ...vars, finish: this.finishRule() };
+	}
+
+	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
+	coordinatorPrompt(): string {
+		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars());
+	}
+
+	/**
+	 * SWARM.md's `wake: coordinator`, sent with the board posts that wake the coordinator: the finish
+	 * rule and the next action. Empty when a project switches the section off.
+	 */
+	coordinatorWake(): string {
+		return section(this.prompts, "wake: coordinator", this.coordinatorVars()) ?? "";
 	}
 
 	/** Milliseconds left in a timed run; undefined without a time limit or before it starts. */

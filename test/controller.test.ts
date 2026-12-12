@@ -666,6 +666,8 @@ describe("SwarmController with real Pi children", () => {
 			expect(prompt).toContain("This run has a time budget: about 20 minutes remain.");
 			expect(prompt).toContain("Call swarm_finish only in the last 5 minutes");
 			expect(prompt).not.toContain("Call swarm_finish when");
+			// So do the board posts that wake it.
+			expect(c.coordinatorWake()).toContain("This run has a time budget: about 20 minutes remain.");
 			expect(c.timeLeftMs()).toBe(20 * 60_000);
 			// A wall-clock step (NTP, suspend, a manual change) moves neither the deadline nor the window.
 			wall += 60 * 60_000;
@@ -744,6 +746,14 @@ describe("SwarmController with real Pi children", () => {
 			expect(c.coordinatorPrompt()).toContain("never check it out where members push");
 			expect(c.coordinatorPrompt()).toContain(
 				`Call swarm_finish when @verifier has signed off on a commit of \`${c.branch}\`, saying which commit.`,
+			);
+			// The posts that wake the coordinator carry the same rule and the next action.
+			const wake = c.coordinatorWake();
+			expect(wake).toContain(
+				`Call swarm_finish when @verifier has signed off on a commit of \`${c.branch}\`, saying which commit.`,
+			);
+			expect(wake).toContain(
+				`If a post above is @verifier's sign-off on the latest commit of \`${c.branch}\`, call swarm_finish now. If it lists failures, @mention their owner with them.`,
 			);
 			land(c, cwd);
 			expect(((await c.finish("done")) as RunResults).outcome).toBe("done");
@@ -921,6 +931,13 @@ describe("SwarmController with real Pi children", () => {
 			const prompt = stub.requests.slice(from).find((r) => r.member === "worker-1")!.system;
 			expect(prompt).toContain(`your own folder at ${folder("worker-1")}`);
 			expect(prompt).not.toMatch(/git push|git rebase/);
+			// The coordinator's wake has the folder rule: no branch, no commit.
+			const wake = c.coordinatorWake();
+			expect(wake).toContain("Call swarm_finish when @verifier has signed off on every worker's latest handoff.");
+			expect(wake).toContain(
+				"If a post above is @verifier's sign-off after the workers' last changes, call swarm_finish now.",
+			);
+			expect(wake).not.toMatch(/commit|swarm\//);
 			// A handoff with nothing in the folder is not done.
 			const empty = (await c.finish("Done")) as FinishRefusal;
 			expect(empty.refused).toContain("@worker-1's folder is empty.");
