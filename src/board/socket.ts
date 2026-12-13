@@ -1,5 +1,5 @@
-// Members talk to the controller's board over a Unix socket, one JSON object per line.
-// The socket lives in a private temp dir (mode 0700), since only this user's processes should post.
+// Members talk to the controller's board over local IPC, one JSON object per line.
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -31,8 +31,14 @@ export class BoardServer {
 	constructor(private handler: BoardHandler) {}
 
 	async listen(): Promise<string> {
-		this.dir = mkdtempSync(join(tmpdir(), "pi-swarm-"));
-		this.path = join(this.dir, "board.sock");
+		if (process.platform === "win32") {
+			// Windows removes the named pipe when the last handle closes.
+			this.path = `\\\\.\\pipe\\pi-swarm-${randomUUID()}`;
+		} else {
+			// Keep the Unix socket inside a private directory (mode 0700).
+			this.dir = mkdtempSync(join(tmpdir(), "pi-swarm-"));
+			this.path = join(this.dir, "board.sock");
+		}
 		this.server = createServer((sock) => this.accept(sock));
 		await new Promise<void>((res, rej) => {
 			this.server?.once("error", rej);

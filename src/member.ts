@@ -1,5 +1,5 @@
 // The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
-// It gives the member three board tools, all served by the controller over a Unix socket:
+// It gives the member three board tools, all served by the controller over local IPC:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";

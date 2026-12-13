@@ -89,6 +89,28 @@ describe("LocalBoard", () => {
 });
 
 describe("board socket", () => {
+	it("keeps simultaneous boards independent when one closes", async () => {
+		const first = new BoardServer(() => ({ parked: false, unread: [] }));
+		const second = new BoardServer(() => ({ parked: true, unread: [] }));
+		const clients: BoardClient[] = [];
+		try {
+			const path = await first.listen();
+			const other = new BoardClient(await second.listen(), "worker-1");
+			const client = new BoardClient(path, "worker-1");
+			clients.push(client, other);
+			expect(await client.request({ op: "park" })).toMatchObject({ parked: false });
+			client.close();
+			await first.close();
+			const late = new BoardClient(path, "worker-1");
+			clients.push(late);
+			await expect(late.request({ op: "park" })).rejects.toThrow();
+			expect(await other.request({ op: "park" })).toMatchObject({ parked: true });
+		} finally {
+			for (const client of clients) client.close();
+			await Promise.all([first.close(), second.close()]);
+		}
+	});
+
 	it("serves post, read and park, and reports handler errors", async () => {
 		const board = new LocalBoard(tmp(), ROSTER);
 		const server = new BoardServer((member, req) => {
