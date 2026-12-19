@@ -399,4 +399,18 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		expect(existsSync(join(own, "wordcount"))).toBe(false);
 		expect(existsSync(join(own, "src", "wordcount", "wordcount"))).toBe(false);
 	});
+
+	it("protects the controller's verified ref from workers and verifiers", () => {
+		const vref = `${worker.refs}verified`;
+		for (const cmd of [
+			`git branch -D ${vref}`,
+			`git branch -f ${vref} HEAD`,
+			`git update-ref refs/heads/${vref} HEAD`,
+			`git push . HEAD:${vref}`,
+			`git checkout ${vref}`,
+		]) {
+			expect(refused(cmd, worker), cmd).toMatch(/verified ref|move your checkout/);
+			expect(refused(cmd, verifier), cmd).toMatch(/verified ref|detached checkout|do not land/);
+		}
+	});
 });

@@ -136,10 +136,11 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	});
 	// The verifier, in any git workspace (a detached checkout of its own, a worktree on its own
 	// branch, or the shared checkout), reports with each post the commit its checkout was at when its
-	// last bash command ended. The controller credits a sign-off only to that commit, and only if the
-	// checkout is still there: a checkout moved after the tests ran (a wake, or swarm_wait handing
-	// over posts) was not tested.
+	// last passing bash command ended on a clean tracked tree. The controller credits a sign-off only
+	// to that commit, and only if the checkout is still there and unmodified: a failed command
+	// (non-zero exit), a modified tracked file, or a checkout moved after the tests ran is not tested.
 	let tested: string | undefined;
+	let lastFailed = false;
 	const follows = process.env[ENV.reportHead] === "1" || byFolder;
 	if (follows)
 		pi.on("tool_result", (event) => {
@@ -147,10 +148,32 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			if (byFolder) {
 				const before = snapshots.get(event.toolCallId);
 				snapshots.delete(event.toolCallId);
+				if (event.isError) {
+					ran = undefined;
+					lastFailed = true;
+					return;
+				}
+				lastFailed = false;
 				ran = before ? { before, after: snapshot() } : undefined;
 				return;
 			}
+			if (event.isError) {
+				tested = undefined;
+				lastFailed = true;
+				return;
+			}
+			lastFailed = false;
 			try {
+				const dirty =
+					execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], {
+						cwd: process.cwd(),
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "ignore"],
+					}).trim() !== "";
+				if (dirty) {
+					tested = undefined;
+					return;
+				}
 				tested = execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
 					cwd: process.cwd(),
 					encoding: "utf8",
@@ -194,6 +217,7 @@ export default function memberExtension(pi: ExtensionAPI): void {
 				draft: params,
 				...(follows && tested ? { tested } : {}),
 				...(byFolder && ran ? { ran } : {}),
+				...(follows && lastFailed ? { failed: true } : {}),
 			});
 			return { content: text(withNote(postedText(entry), note)), details: { seq: entry.seq } };
 		},

@@ -533,9 +533,12 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		const b = nameOf(ref);
 		return ctx.refs !== undefined && b.startsWith(ctx.refs) && b.length > ctx.refs.length;
 	};
-	/** The team branch or a teammate's: only landing pushes (fast-forwards) may move the team branch. */
+	/** The team branch, the controller's verified ref, or a teammate's branch. */
+	const verifiedRef = ctx.refs ? `${ctx.refs}verified` : undefined;
 	const theirs = (b: string) =>
-		b === ctx.team || (inRun(b) && b !== ctx.own && (ctx.branches ? ctx.branches.includes(b) : isBranch(b)));
+		b === ctx.team ||
+		(verifiedRef !== undefined && b === verifiedRef) ||
+		(inRun(b) && b !== ctx.own && (ctx.branches ? ctx.branches.includes(b) : isBranch(b)));
 	/** A branch this member may create, reset or delete: its own, or another of the run's that is nobody else's. */
 	const mine = (ref: string) => {
 		const b = nameOf(ref);
@@ -557,9 +560,11 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		`Refused: ${what} would change ${b}, which is ${
 			b === ctx.team
 				? "the team branch: work lands on it only by git push . HEAD:<it>, which fast-forwards"
-				: theirs(b)
-					? "a teammate's branch"
-					: `not one of this run's branches (${ctx.refs}…)`
+				: b === verifiedRef
+					? "the controller's verified ref: only the controller advances it after a passing verifier sign-off"
+					: theirs(b)
+						? "a teammate's branch"
+						: `not one of this run's branches (${ctx.refs}…)`
 		}. ${branchRule()}.`;
 	/** Putting the checkout on branch `b` (creating or resetting it first, perhaps): only the member's own. */
 	const attach = (sub: string, b: string): string | undefined => {
@@ -615,7 +620,8 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 			if (target && before.some((a) => a.text === "-t" || a.text === "--track"))
 				return attach(sub, target.replace(/^(refs\/remotes\/)?[^/]+\//, ""));
 			if (!target || target === ctx.own) return undefined;
-			if (target === "-" || sub === "switch" || isBranch(nameOf(target))) return attach(sub, target);
+			if (target === "-" || sub === "switch" || nameOf(target) === verifiedRef || isBranch(nameOf(target)))
+				return attach(sub, target);
 			return undefined;
 		}
 		if (sub === "rebase") {

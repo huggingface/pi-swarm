@@ -65,7 +65,12 @@ describe("SWARM.md", () => {
 		);
 		expect(v).toMatch(/Never rewrite them, or the code they test, in a script of your own/);
 		expect(v).toMatch(/Check each requirement in the goal on the real program.*run the tool on it/);
+		expect(v).toMatch(/probe at least two edge or boundary cases/);
+		expect(v).toMatch(/without prescribing patch code/);
 		expect(v).toMatch(/If anything fails, do not sign off/);
+		expect(() =>
+			buildPlan({ id: "v", goal: "g", members: [{ id: "verified", role: "worker", brief: "b" }] }, MODEL),
+		).toThrow(/reserved member id @verified/);
 		const nv = memberPrompt(plan, plan.members.find((m) => m.id === "verifier")!, "/tmp/s", p, "b", true);
 		expect(nv).toContain("run their tests as they are");
 		expect(nv).toContain(

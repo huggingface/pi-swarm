@@ -22,6 +22,8 @@ export type BoardRequest =
 			 * that were there, unchanged, the whole time the command ran.
 			 */
 			ran?: { before: Record<string, string>; after: Record<string, string> };
+			/** True when the verifier's last bash command exited with an error (non-zero). */
+			failed?: boolean;
 	  }
 	| { op: "read"; since?: number; limit?: number }
 	| { op: "park"; reason?: string };

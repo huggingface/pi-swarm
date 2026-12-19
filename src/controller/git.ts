@@ -44,6 +44,45 @@ export function headSync(cwd: string): string | undefined {
 	}
 }
 
+/**
+ * Whether any tracked file in `cwd` differs from HEAD (modified, staged or deleted), read
+ * synchronously; untracked files (reports, caches) do not count.
+ */
+export function trackedDirtySync(cwd: string): boolean {
+	try {
+		return (
+			execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], {
+				cwd,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim() !== ""
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Atomically advance `refs/heads/<branch>` to `commit` when it has no ref yet or `commit` is a
+ * descendant of the current ref (monotonic ratchet: never rewinds a verified commit).
+ */
+export async function advanceVerifiedRef(root: string, branch: string, commit: string): Promise<boolean> {
+	const ref = `refs/heads/${branch}`;
+	const cur = await git(root, "rev-parse", "--verify", "-q", `${ref}^{commit}`).catch(() => undefined);
+	if (cur === commit) return true;
+	if (cur) {
+		const desc = await git(root, "merge-base", "--is-ancestor", cur, commit).then(
+			() => true,
+			() => false,
+		);
+		if (!desc) return false;
+		await git(root, "update-ref", ref, commit, cur);
+		return true;
+	}
+	await git(root, "update-ref", ref, commit, "0".repeat(40));
+	return true;
+}
+
 export async function repoRoot(cwd: string): Promise<string | undefined> {
 	try {
 		return await git(cwd, "rev-parse", "--show-toplevel");

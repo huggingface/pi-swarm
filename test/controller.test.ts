@@ -765,6 +765,87 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
+	it("rejects verifier sign-offs after a failing command or dirty tracked edits, and pins swarm/<run>/verified monotonically", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		let a = "";
+		let b = "";
+		let job: Call[] = [];
+		let jobs = 0;
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.turn === 0) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			return r.step === 0 ? { tool: "read_board" } : (job[r.step - 1] ?? { tool: "swarm_wait" });
+		};
+		const runVerifier = async (calls: Call[], sha: string) => {
+			job = [
+				...calls,
+				{
+					tool: "post_message",
+					args: { text: `Checked ${sha.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+				},
+			];
+			const turn = ++jobs;
+			c.board.postSync("worker-1", { text: `Landed ${sha.slice(0, 7)}, @verifier please check` });
+			await until(
+				() => mine().some((r) => r.member === "verifier" && r.turn === turn && r.step === job.length + 1),
+				30_000,
+				`verifier turn ${turn} sign-off`,
+			);
+			await until(() => parked(c, "verifier"), 30_000, `verifier turn ${turn} parked`);
+			const req = mine().find((r) => r.member === "verifier" && r.turn === turn && r.step === job.length + 1);
+			return JSON.stringify(req?.messages.at(-1));
+		};
+		const hasVerifiedRef = () =>
+			(() => {
+				try {
+					return g(cwd, "rev-parse", "--verify", "-q", `refs/heads/${c.verifiedBranch}`);
+				} catch {
+					return undefined;
+				}
+			})();
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			// 1. Broken commit A: test exits non-zero -> sign-off rejected, no verified ref.
+			a = landFile(cwd, c.branch, "test.sh", "exit 1\n");
+			const failedNote = await runVerifier([{ tool: "bash", args: { command: "sh test.sh" } }], a);
+			expect(failedNote).toContain("last command failed (non-zero exit)");
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain("followed a failing command");
+			expect(hasVerifiedRef()).toBeUndefined();
+
+			// 2. Verifier modifies tracked test.sh via bash so tests exit 0 -> sign-off still rejected.
+			const dirtyNote = await runVerifier(
+				[{ tool: "bash", args: { command: "printf 'exit 0\\n' > test.sh && sh test.sh" } }],
+				a,
+			);
+			expect(dirtyNote).toContain("modified tracked files");
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain("modified tracked files");
+			expect(hasVerifiedRef()).toBeUndefined();
+
+			// 3. Fixed commit B: followTeam moves to clean B, test exits 0 -> sign-off accepted & verified ref pinned to B.
+			b = landFile(cwd, c.branch, "test.sh", "exit 0\n");
+			const okNote = await runVerifier([{ tool: "bash", args: { command: "sh test.sh" } }], b);
+			expect(okNote).not.toContain("does not count");
+			expect(hasVerifiedRef()).toBe(b);
+
+			// 4. Late regressive commit C lands and run stops before C is verified -> verified ref stays pinned at B.
+			const regressed = landFile(cwd, c.branch, "test.sh", "exit 1\n");
+			const res = await c.stop("Stopped after regression");
+			expect(res.branch.commit).toBe(regressed);
+			expect(res.branch.verified).toBe(b);
+			expect(hasVerifiedRef()).toBe(b);
+			expect(c.board.entries.at(-1)?.text).toContain(`last verified ${b.slice(0, 7)} (${c.verifiedBranch})`);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
 	it("warns at the end of a run when the user's checkout changed", async () => {
 		const cwd = repo();
 		const c = controller(cwd);

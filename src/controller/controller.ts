@@ -29,6 +29,7 @@ import { type Collected, collectFolder, folderFiles, folderState, hasFiles } fro
 import {
 	addScratchWorktree,
 	addWorktree,
+	advanceVerifiedRef,
 	type CheckoutState,
 	checkoutChanges,
 	checkoutState,
@@ -40,6 +41,7 @@ import {
 	repoRoot,
 	setAside,
 	snapshotCommit,
+	trackedDirtySync,
 	type Worktree,
 } from "./git.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
@@ -144,8 +146,8 @@ export interface RunResults {
 	members: Record<MemberId, Usage & { wakes: number; turns: number; toolErrors: number; posts: number; reads: number }>;
 	/** Workers and verifiers that never posted. */
 	silent: MemberId[];
-	/** The team's shared branch and its last commit. */
-	branch: { name: string; commit?: string };
+	/** The team's shared branch, its last commit, and the last commit the verifier signed off on. */
+	branch: { name: string; commit?: string; verified?: string };
 	prompts: { sources: string[]; hash: string };
 	totals: Usage;
 	posts: number;
@@ -373,6 +375,8 @@ export class SwarmController implements SwarmSource {
 	private coordinatorQueued = false;
 	private coordinatorPosts = 0;
 	private branchHead: string | undefined;
+	/** The last commit of `branch` that passed verifier sign-off (pinned to `verifiedBranch`). */
+	private verifiedCommit: string | undefined;
 	private deadline: number | undefined;
 	private earlyFinish: RunResults["earlyFinish"];
 	private output: RunResults["output"];
@@ -395,10 +399,11 @@ export class SwarmController implements SwarmSource {
 	private stuckDetails: RunResults["cannotGoOn"];
 	/**
 	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
-	 * results to the coordinator, by post number, and whether its last bash command ended there
-	 * (`tested`). A sign-off counts for the commit it was tested on, not the one its text names.
+	 * results to the coordinator, by post number, whether its last bash command passed there
+	 * (`tested`), whether tracked files were modified (`dirty`), and whether its last command
+	 * exited non-zero (`failed`). A sign-off counts only for a clean, passing check at that commit.
 	 */
-	private checkedAt = new Map<number, { at?: string; tested: boolean }>();
+	private checkedAt = new Map<number, { at?: string; tested: boolean; dirty: boolean; failed?: boolean }>();
 	/**
 	 * Subfolder mode: the verifier's sign-offs, by post number. Each records the workers' files when
 	 * it was posted (`state`, and each file's fingerprint in `team`), why the verifier's folder did not
@@ -407,7 +412,10 @@ export class SwarmController implements SwarmSource {
 	 * (`tested`). It is the folder equivalent of a git sign-off's commit: it counts only for files the
 	 * verifier's last command ran on. The verifier's own files (test output, notes) do not matter.
 	 */
-	private covered = new Map<number, { state: string; team: Map<string, string>; gap?: Unmet; tested: boolean }>();
+	private covered = new Map<
+		number,
+		{ state: string; team: Map<string, string>; gap?: Unmet; tested: boolean; failed?: boolean }
+	>();
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
 	private wakeWhenIdle = false;
 	/**
@@ -432,6 +440,8 @@ export class SwarmController implements SwarmSource {
 	private noGit = false;
 	/** The team's shared branch: members land work on it, and it is what the run produces. */
 	readonly branch: string;
+	/** Monotonic ref pinned to the latest commit of `branch` that passed verifier sign-off. */
+	readonly verifiedBranch: string;
 	results: RunResults | undefined;
 
 	constructor(private opts: ControllerOptions) {
@@ -442,6 +452,7 @@ export class SwarmController implements SwarmSource {
 		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
 		this.prompts = opts.prompts ?? loadPrompts(opts.cwd);
 		this.branch = `swarm/${this.runId}/main`;
+		this.verifiedBranch = `swarm/${this.runId}/verified`;
 		// Branches are unique to the run, so a new run never reuses an old base or a retained worktree.
 		this.plan = {
 			...opts.plan,
@@ -540,7 +551,10 @@ export class SwarmController implements SwarmSource {
 	private async signOffGap(verifier: MemberId, reports: BoardEntry[], head: string): Promise<string | undefined> {
 		for (const e of reports.slice(-20).reverse()) {
 			const rec = this.checkedAt.get(e.seq);
-			if (rec?.at === head && rec.tested && (await this.namesCommit([e], head))) return undefined;
+			if (rec?.at === head && rec.tested && !rec.dirty && !rec.failed && (await this.namesCommit([e], head))) {
+				await this.pinVerified(head);
+				return undefined;
+			}
 		}
 		const sha = head.slice(0, 7);
 		const missing = `@${verifier} has not signed off on the last commit of \`${this.branch}\` (${sha})`;
@@ -550,9 +564,26 @@ export class SwarmController implements SwarmSource {
 		const rec = this.checkedAt.get(last.seq);
 		if (rec?.at !== head)
 			return `${missing}: its last sign-off (#${last.seq}) was posted with its checkout at ${rec?.at?.slice(0, 7) ?? "no commit"}, so it covers that commit, not ${sha}. @mention it to check ${sha}: each wake moves its checkout there.`;
+		if (rec.dirty)
+			return `${missing}: its last sign-off (#${last.seq}) was posted with modified tracked files in its checkout, so it did not test ${sha} as committed. @mention it to discard its edits (git checkout -- .) and rerun the tests at ${sha}.`;
+		if (rec.failed)
+			return `${missing}: its last sign-off (#${last.seq}) followed a failing command (non-zero exit), so ${sha} did not pass. @mention it to report the failing case to its owner or rerun the checks so they pass.`;
 		if (!rec.tested)
 			return `${missing}: its last sign-off (#${last.seq}) was posted at ${sha}, but none of its commands ran there after its checkout moved to it, so ${sha} was not tested. @mention it to run the tests at ${sha}.`;
 		return `${missing}: its last sign-off (#${last.seq}) was made at ${sha} but must name that commit.`;
+	}
+
+	/** Pin `verifiedBranch` monotonically to `commit` when it is on `branch`. */
+	private async pinVerified(commit: string): Promise<void> {
+		if (this.noGit || !this.commit || this.verifiedCommit === commit) return;
+		const onBranch = await git(this.root, "merge-base", "--is-ancestor", commit, this.branch).then(
+			() => true,
+			() => false,
+		);
+		if (!onBranch) return;
+		if (await advanceVerifiedRef(this.root, this.verifiedBranch, commit).catch(() => false)) {
+			this.verifiedCommit = commit;
+		}
 	}
 
 	/** Whether any of these posts names `commit` (a SHA or a prefix of 7 or more hex digits of it). */
@@ -644,6 +675,11 @@ export class SwarmController implements SwarmSource {
 		if (r.state !== state)
 			return { text: `Files in the workers' folders changed after @${verifier}'s sign-off (#${last.seq}).`, who: v };
 		if (r.gap) return { text: `@${verifier}'s sign-off (#${last.seq}) does not count: ${r.gap.text}`, who: r.gap.who };
+		if (r.failed)
+			return {
+				text: `@${verifier}'s sign-off (#${last.seq}) does not count: its last command failed (non-zero exit). @mention it to report the failure to its owner or rerun the checks so they pass.`,
+				who: v,
+			};
 		return {
 			text: `@${verifier}'s sign-off (#${last.seq}) does not count: ${UNTESTED} @mention it to run the checks again and sign off.`,
 			who: v,
@@ -935,15 +971,21 @@ export class SwarmController implements SwarmSource {
 			const entry = this.board.postSync(member, req.draft);
 			m.posts++;
 			// From a member's session (not a test's or the controller's post): the sign-off counts only
-			// if the member's last command ended at the commit its checkout is at now.
+			// if the member's last command passed on a clean tracked tree at the commit its checkout is at now.
 			const rec = this.checkedAt.get(entry.seq);
-			if (rec) rec.tested = rec.at !== undefined && req.tested === rec.at;
-			// Without git: the workers' files were in its folder, unchanged, all through its last command.
+			if (rec) {
+				rec.failed = Boolean(req.failed);
+				rec.tested = !rec.failed && !rec.dirty && rec.at !== undefined && req.tested === rec.at;
+			}
+			// Without git: the workers' files were in its folder, unchanged, all through its last passing command.
 			const cov = this.covered.get(entry.seq);
 			if (cov) {
 				const ran = req.ran;
+				cov.failed = Boolean(req.failed);
 				cov.tested =
-					ran !== undefined && [...cov.team].every(([rel, fp]) => ran.before[rel] === fp && ran.after[rel] === fp);
+					!cov.failed &&
+					ran !== undefined &&
+					[...cov.team].every(([rel, fp]) => ran.before[rel] === fp && ran.after[rel] === fp);
 			}
 			const note = await this.signOffNote(entry);
 			return note ? { entry, note } : { entry };
@@ -986,7 +1028,12 @@ export class SwarmController implements SwarmSource {
 			});
 		}
 		// Read now, before anything else runs: the checkout the sign-off was made in.
-		else if (report && author) this.checkedAt.set(e.seq, { at: headSync(author.cwd), tested: true });
+		else if (report && author)
+			this.checkedAt.set(e.seq, {
+				at: headSync(author.cwd),
+				tested: true,
+				dirty: trackedDirtySync(author.cwd),
+			});
 		if (author) {
 			this.coordinatorStreak.posts = 0;
 			this.coordinatorStreak.refused = 0;
@@ -1299,9 +1346,13 @@ export class SwarmController implements SwarmSource {
 			const cap = this.opts.policy.budgetUsd;
 			const spent = this.spent();
 			const head = this.noGit ? undefined : await this.teamHead();
+			const verifiedNote =
+				this.verifiedCommit && head && this.verifiedCommit !== head
+					? `; last verified commit: ${this.verifiedCommit.slice(0, 7)} (\`${this.verifiedBranch}\`)`
+					: "";
 			const work = this.noGit
 				? `the members' folders are copied into swarm-output/${this.runId}/`
-				: `the team branch \`${this.branch}\`${head ? ` (at ${head.slice(0, 7)})` : ""} and the members' branches are kept`;
+				: `the team branch \`${this.branch}\`${head ? ` (at ${head.slice(0, 7)})` : ""}${verifiedNote} and the members' branches are kept`;
 			const next = [
 				...(cap && !this.budgetAllows(1) ? ["raise budgetUsd in .pi/swarm.json and start a new run"] : []),
 				missing.length
@@ -1463,6 +1514,8 @@ export class SwarmController implements SwarmSource {
 		const cov = this.covered.get(e.seq);
 		if (cov) {
 			if (cov.gap) return `This sign-off does not count: ${cov.gap.text}`;
+			if (cov.failed)
+				return "This sign-off does not count: your last command failed (non-zero exit). Report the failing case to its owner, or run the checks so they pass, then post your sign-off again.";
 			if (!cov.tested)
 				return `This sign-off does not count: ${UNTESTED.replace("its folder", "your folder").replace("its last command", "your last command")} Run the checks there again now, then post your sign-off again.`;
 			return undefined;
@@ -1473,10 +1526,16 @@ export class SwarmController implements SwarmSource {
 		const head = await this.teamHead();
 		if (!head) return undefined;
 		const sha = head.slice(0, 7);
-		if (at === head)
-			return rec.tested
-				? undefined
-				: `Your checkout moved to ${sha} after your last command ran, so nothing you ran tested ${sha} and this sign-off does not count. Run the committed tests and the program there now, then post your sign-off again naming ${sha}.`;
+		if (at === head) {
+			if (rec.dirty)
+				return `Your checkout has modified tracked files, so this sign-off does not count for ${sha}. Discard your edits (git checkout -- .), run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
+			if (rec.failed)
+				return `Your last command failed (non-zero exit), so this sign-off does not count for ${sha}. Report the failing case to its owner, or run the committed tests and the program so they pass, then post your sign-off again naming ${sha}.`;
+			if (!rec.tested)
+				return `Your checkout moved to ${sha} after your last command ran, so nothing you ran tested ${sha} and this sign-off does not count. Run the committed tests and the program there now, then post your sign-off again naming ${sha}.`;
+			if (await this.namesCommit([e], head)) await this.pinVerified(head);
+			return undefined;
+		}
 		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${sha}, the latest commit of \`${this.branch}\`, so this sign-off does not count for ${sha}. Run git checkout --detach ${this.branch}, run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
 	}
 
@@ -1985,9 +2044,13 @@ export class SwarmController implements SwarmSource {
 		const trail = out
 			? `${out.copied.length} files collected in ${out.dir}${out.skipped.length ? `; kept the existing ${out.skipped.join(", ")} (not overwritten)` : ""}${out.error ? `; collecting failed: ${out.error}` : ""}`
 			: `worktrees removed ${cleaned.removed.length}${cleaned.kept.length ? `, kept ${cleaned.kept.map((k) => `${k.worktree.member} (${k.reason})`).join(", ")}` : ""}`;
+		const verifiedTrail =
+			!out && this.verifiedCommit && this.branchHead && this.verifiedCommit !== this.branchHead
+				? ` · last verified ${this.verifiedCommit.slice(0, 7)} (${this.verifiedBranch})`
+				: "";
 		this.board.postSync("system", {
 			kind: "system",
-			text: `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · ${trail}`,
+			text: `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · ${trail}${verifiedTrail}`,
 		});
 		if (moved) this.board.postSync("system", { kind: "system", text: moved });
 		const results = this.writeResults(outcome, summary, cleaned);
@@ -2080,7 +2143,11 @@ export class SwarmController implements SwarmSource {
 			totals: totals(Object.values(members).map((u) => ({ usage: u }) as unknown as MemberView)),
 			posts: this.board.entries.length,
 			silent,
-			branch: { name: this.branch, ...(this.branchHead ? { commit: this.branchHead } : {}) },
+			branch: {
+				name: this.branch,
+				...(this.branchHead ? { commit: this.branchHead } : {}),
+				...(this.verifiedCommit ? { verified: this.verifiedCommit } : {}),
+			},
 			prompts: { sources: this.prompts.sources, hash: this.prompts.hash },
 			stalls: this.stalls,
 			...(this.output ? { output: this.output } : {}),

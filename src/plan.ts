@@ -59,7 +59,7 @@ export function buildPlan(
 ): SwarmPlan {
 	const git = opts.git ?? true;
 	const id = slug(input.id || input.goal);
-	const seen = new Set(["coordinator", "monitor"]);
+	const seen = new Set(["coordinator", "monitor", "verified"]);
 	const members: PlanMember[] = [
 		{
 			id: "coordinator",
