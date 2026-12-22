@@ -33,6 +33,7 @@ import {
 	checkoutChanges,
 	checkoutState,
 	cleanupWorktrees,
+	fallbackGitIdentEnv,
 	findGit,
 	git,
 	gitWrapper,
@@ -797,8 +798,17 @@ export class SwarmController implements SwarmSource {
 
 		this.phase = "running";
 		this.writeMembers();
+		const hasWorkers = plan.members.some((m) => m.role === "worker");
 		for (const pm of plan.members.filter(isChildRole)) {
-			this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
+			// A brief targets only its recipient (mentioning @verifier inside a worker's brief must not
+			// wake the verifier at start-up). A verifier with workers waits until work is handed off.
+			const wake = pm.role === "verifier" && hasWorkers ? [] : [pm.id];
+			this.board.postSync("coordinator", {
+				to: [pm.id],
+				kind: "brief",
+				text: pm.brief,
+				wake,
+			});
 		}
 		const trees = spawned.filter((m) => m.worktree).map((m) => m.worktree!.branch);
 		this.board.postSync("system", {
@@ -878,27 +888,34 @@ export class SwarmController implements SwarmSource {
 		const gen = m.generation;
 		const scratch = join(this.runDir, "scratch", m.plan.id);
 		mkdirSync(scratch, { recursive: true });
+		const baseEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			...this.opts.env,
+			PI_SWARM_SOCKET: socket,
+			PI_SWARM_MEMBER: m.plan.id,
+			PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
+			// A private temp folder: the member may write there and nowhere else outside its workspace.
+			PI_SWARM_SCRATCH: scratch,
+			TMPDIR: scratch,
+			TMP: scratch,
+			TEMP: scratch,
+			...this.gitPin(m, scratch),
+			// A verifier's sign-off counts only where its last command ran: it reports that commit.
+			...(m.plan.role === "verifier" && !this.noGit ? { PI_SWARM_REPORT_HEAD: "1" } : {}),
+			// Without git, the state of its own folder there: a sign-off counts only for files it ran on.
+			...(m.plan.role === "verifier" && this.noGit ? { PI_SWARM_REPORT_FOLDER: "1" } : {}),
+		};
+		// In clean containers without global git user.name/email, provide a fallback author/committer
+		// identity (matching snapshotCommit) so workers never crash on `Author identity unknown`.
+		const gitIdent =
+			m.worktree && !m.worktree.scratch
+				? await fallbackGitIdentEnv(m.cwd, baseEnv, m.plan.id, `${m.plan.id}@pi-swarm.local`)
+				: {};
 		const child = new RpcChild({
 			command: pi.command,
 			args,
 			cwd: m.cwd,
-			env: {
-				...process.env,
-				...this.opts.env,
-				PI_SWARM_SOCKET: socket,
-				PI_SWARM_MEMBER: m.plan.id,
-				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
-				// A private temp folder: the member may write there and nowhere else outside its workspace.
-				PI_SWARM_SCRATCH: scratch,
-				TMPDIR: scratch,
-				TMP: scratch,
-				TEMP: scratch,
-				...this.gitPin(m, scratch),
-				// A verifier's sign-off counts only where its last command ran: it reports that commit.
-				...(m.plan.role === "verifier" && !this.noGit ? { PI_SWARM_REPORT_HEAD: "1" } : {}),
-				// Without git, the state of its own folder there: a sign-off counts only for files it ran on.
-				...(m.plan.role === "verifier" && this.noGit ? { PI_SWARM_REPORT_FOLDER: "1" } : {}),
-			},
+			env: { ...baseEnv, ...gitIdent },
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
 			},
@@ -945,7 +962,7 @@ export class SwarmController implements SwarmSource {
 				cov.tested =
 					ran !== undefined && [...cov.team].every(([rel, fp]) => ran.before[rel] === fp && ran.after[rel] === fp);
 			}
-			const note = await this.signOffNote(entry);
+			const note = (await this.signOffNote(entry)) ?? (await this.unpushedNote(m, entry));
 			return note ? { entry, note } : { entry };
 		}
 		if (req.op === "read") {
@@ -1428,9 +1445,12 @@ export class SwarmController implements SwarmSource {
 	private checkoutNote(latest: Followed | undefined): string | undefined {
 		if (!latest) return undefined;
 		const sha = latest.head.slice(0, 7);
+		const hasWorkers = this.plan.members.some((pm) => pm.role === "worker");
 		const at = latest.failed
 			? `Your checkout could not be moved to ${sha}, the latest commit of \`${this.branch}\` (${latest.failed}); it is still at ${latest.at?.slice(0, 7) ?? "its last commit"}. Run git checkout --detach ${this.branch} there, then the committed tests as they are and the program on a real input; a sign-off must name ${sha}.`
-			: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
+			: latest.head === this.commit && hasWorkers
+				? `Your checkout is at ${sha}, the base commit of \`${this.branch}\` — no worker has landed a commit yet. Call swarm_wait to park until a worker lands work and @mentions you.`
+				: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
 		const kept =
 			latest.kept.length && latest.keptIn
 				? `Before moving it, the files you changed there and your files at paths that commit now tracks were put in ${latest.keptIn}: ${latest.kept.slice(0, 5).join(", ")}${latest.kept.length > 5 ? ` and ${latest.kept.length - 5} more` : ""}.`
@@ -1478,6 +1498,30 @@ export class SwarmController implements SwarmSource {
 				? undefined
 				: `Your checkout moved to ${sha} after your last command ran, so nothing you ran tested ${sha} and this sign-off does not count. Run the committed tests and the program there now, then post your sign-off again naming ${sha}.`;
 		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${sha}, the latest commit of \`${this.branch}\`, so this sign-off does not count for ${sha}. Run git checkout --detach ${this.branch}, run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
+	}
+
+	/**
+	 * For a worker's handoff post (a result, or a mention of the verifier): when the worker
+	 * committed locally or edited tracked files without pushing to the team branch, warn it
+	 * immediately in post_message's result with the exact push command.
+	 */
+	private async unpushedNote(m: Member, e: BoardEntry): Promise<string | undefined> {
+		if (m.plan.role !== "worker" || this.noGit || !m.worktree || !this.commit) return undefined;
+		const handoff = e.kind === "result" || e.to.some((id) => this.members.get(id)?.plan.role === "verifier");
+		if (!handoff) return undefined;
+		const verifierId = this.plan.members.find((pm) => pm.role === "verifier")?.id;
+		const verifier = verifierId ? `@${verifierId}` : "the verifier";
+		const aheadRaw = await git(m.cwd, "rev-list", "--count", `${this.branch}..HEAD`).catch(() => "0");
+		const ahead = Number.parseInt(aheadRaw, 10) || 0;
+		if (ahead > 0) {
+			const sha = (await git(m.cwd, "rev-parse", "--short", "HEAD").catch(() => "HEAD")).trim();
+			return `Warning: ${ahead} commit${ahead === 1 ? "" : "s"} on your branch (HEAD ${sha}) ${ahead === 1 ? "is" : "are"} not yet on \`${this.branch}\`, so ${verifier} and the run's result cannot see ${ahead === 1 ? "it" : "them"}. Run \`git push . HEAD:${this.branch}\` now (if rejected as non-fast-forward, run \`git rebase ${this.branch}\` and push again).`;
+		}
+		const dirty = await git(m.cwd, "status", "--porcelain", "--untracked-files=no").catch(() => "");
+		if (dirty) {
+			return `Warning: you have uncommitted changes to tracked files in your worktree that are not on \`${this.branch}\`. Commit them and run \`git push . HEAD:${this.branch}\` so ${verifier} can test them.`;
+		}
+		return undefined;
 	}
 
 	/**
@@ -1879,6 +1923,7 @@ export class SwarmController implements SwarmSource {
 			// Refused again with nothing new from members (no post, nothing landed): count it. A refusal
 			// while members work does not count, since their turns are progress.
 			const busy = unmet.some((u) => u.includes("still working"));
+			const onlyBusy = busy && unmet.every((u) => u.includes("still working"));
 			const progress = await this.progress();
 			// Once everyone has stopped, checkStuck takes it from here (a refusal while members work is
 			// left to wakeWhenIdle).
@@ -1901,7 +1946,20 @@ export class SwarmController implements SwarmSource {
 			}
 			this.lastRefusal = { turn: this.coordinatorTurn, unmet: key };
 			// Members still working may end their turns without posting to the coordinator: wake it then.
-			if (unmet.some((u) => u.includes("still working"))) this.wakeWhenIdle = true;
+			if (busy) this.wakeWhenIdle = true;
+			// When the work is already landed and signed off and the only unmet check is an active turn
+			// closing out, end the coordinator's turn immediately instead of asking it to post (which
+			// wakes members back up into a livelock). wakeWhenIdle wakes the coordinator once idle.
+			if (onlyBusy) {
+				return {
+					refused: [
+						"swarm_finish refused: the work is not done yet.",
+						unmet.map((u) => `- ${u}`).join("\n"),
+						"Do not post on the board or @mention members while they are finishing: posting wakes them into new turns. Your turn ends here; you will be woken automatically once active turns end.",
+					].join("\n\n"),
+					endTurn: true,
+				};
+			}
 			return {
 				refused: [
 					"swarm_finish refused: the work is not done yet.",
