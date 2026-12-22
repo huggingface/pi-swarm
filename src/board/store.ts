@@ -11,6 +11,8 @@ export interface BoardDraft {
 	kind?: PostKind;
 	text: string;
 	ref?: number;
+	/** Explicit wake list overriding wakeesFor (e.g. [] to record a brief without waking yet). */
+	wake?: MemberId[];
 }
 
 export interface BoardPage {
@@ -135,8 +137,9 @@ export class LocalBoard implements BoardBackend {
 			...(draft.ref ? { ref: draft.ref } : {}),
 		};
 		entry.to = this.recipients(entry);
-		const wake = this.wakeesFor(entry);
-		if (wake.length !== entry.to.length) entry.wake = wake;
+		const wake = draft.wake !== undefined ? draft.wake : this.wakeesFor(entry);
+		const sameWake = wake.length === entry.to.length && wake.every((id) => entry.to.includes(id));
+		if (!sameWake) entry.wake = wake;
 		appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
 		this.entries.push(entry);
 		// Posting does not advance the author's read cursor: a mention that arrived after its last

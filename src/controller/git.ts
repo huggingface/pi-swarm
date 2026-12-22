@@ -61,6 +61,30 @@ export async function hasCommit(root: string): Promise<boolean> {
 }
 
 /**
+ * Fallback GIT_AUTHOR_* / GIT_COMMITTER_* env vars when git cannot resolve an identity (for
+ * example in clean containers without global user.name/user.email). Leaves configured identities
+ * untouched.
+ */
+export async function fallbackGitIdentEnv(
+	cwd: string,
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	name = "pi-swarm",
+	email = "pi-swarm@localhost",
+): Promise<NodeJS.ProcessEnv> {
+	const out: NodeJS.ProcessEnv = {};
+	for (const role of ["AUTHOR", "COMMITTER"] as const) {
+		const ok = await run("git", ["var", `GIT_${role}_IDENT`], { cwd, env: baseEnv }).then(
+			() => true,
+			() => false,
+		);
+		if (ok) continue;
+		out[`GIT_${role}_NAME`] = name;
+		out[`GIT_${role}_EMAIL`] = email;
+	}
+	return out;
+}
+
+/**
  * A commit of the working tree, for a repository with no commits yet, so worktrees have a base.
  * It is built in a private index (`indexFile`) and gets no ref: the user's HEAD, branch, index and
  * config are untouched. Ignored files and the `exclude` globs are left out; an empty tree gives an
@@ -68,13 +92,9 @@ export async function hasCommit(root: string): Promise<boolean> {
  * is pi-swarm.
  */
 export async function snapshotCommit(root: string, indexFile: string, exclude: string[]): Promise<string> {
-	const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: indexFile };
+	const fallback = await fallbackGitIdentEnv(root, process.env);
+	const env: NodeJS.ProcessEnv = { ...process.env, ...fallback, GIT_INDEX_FILE: indexFile };
 	const g = async (...args: string[]) => (await run("git", args, { cwd: root, env })).stdout.trim();
-	for (const role of ["AUTHOR", "COMMITTER"]) {
-		if (await g("var", `GIT_${role}_IDENT`).then(Boolean, () => false)) continue;
-		env[`GIT_${role}_NAME`] = "pi-swarm";
-		env[`GIT_${role}_EMAIL`] = "pi-swarm@localhost";
-	}
 	await g("add", "-A", "--", ".", ...exclude.map((p) => `:(exclude,glob)${p}`));
 	return g("commit-tree", await g("write-tree"), "-m", "pi-swarm base");
 }

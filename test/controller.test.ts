@@ -384,6 +384,7 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
+			c.board.postSync("worker-1", { text: "@verifier please check" });
 			await until(() => mine().some((r) => r.member === "verifier" && r.step === 2), 30_000, "verifier done");
 			const after = mine().find((r) => r.member === "verifier" && r.step === 1)!;
 			const writeResult = JSON.stringify(after.messages.at(-1));
@@ -439,6 +440,7 @@ describe("SwarmController with real Pi children", () => {
 		let results: RunResults | undefined;
 		try {
 			await c.start();
+			c.board.postSync("worker-1", { text: "@verifier please check" });
 			await until(() => mine().some((r) => r.member === "worker-1" && r.step === worker.length), 60_000, "worker done");
 			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier done");
 			expect(resultOf("worker-1", 0)).toMatch(/Refused: cd .* leaves your workspace/);
@@ -481,10 +483,9 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			const base = g(cwd, "rev-parse", c.branch);
-			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier's first turn");
-			expect(wakeOf(0)).toContain(`Your checkout is now at ${base.slice(0, 7)}, the latest commit of`);
-			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
+			// Verifier stays parked with 0 wakes until a worker lands work and @mentions it.
+			expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(0);
 			// A worker lands test_case.py; the verifier changed a tracked file and left files of its own,
 			// one of them at the path the landed commit now tracks.
 			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
@@ -492,8 +493,8 @@ describe("SwarmController with real Pi children", () => {
 			writeFileSync(join(vwt, "my_case.py"), "x\n");
 			writeFileSync(join(vwt, "test_case.py"), "verifier's case\n");
 			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
-			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
-			expect(wakeOf(1)).toContain(
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier woken");
+			expect(wakeOf(0)).toContain(
 				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${landed.slice(0, 7)}.`,
 			);
 			expect(g(vwt, "rev-parse", "HEAD")).toBe(landed);
@@ -506,12 +507,12 @@ describe("SwarmController with real Pi children", () => {
 			// In a fresh folder of the controller's, under the run's kept/, not in the verifier's scratch.
 			const [name, ...more] = readdirSync(join(c.runDir, "kept", "verifier"));
 			expect(more).toEqual([]);
-			expect(name).toMatch(/^wake-2-/);
+			expect(name).toMatch(/^wake-1-/);
 			const kept = join(c.runDir, "kept", "verifier", name!);
 			expect(readFileSync(join(kept, "README.md"), "utf8")).toBe("verifier's edit\n");
 			expect(readFileSync(join(kept, "test_case.py"), "utf8")).toBe("verifier's case\n");
 			expect(existsSync(join(kept, "my_case.py"))).toBe(false);
-			expect(wakeOf(1)).toContain(`were put in ${kept}: test_case.py, README.md.`);
+			expect(wakeOf(0)).toContain(`were put in ${kept}: test_case.py, README.md.`);
 			// Workers' wakes say nothing of it.
 			expect(
 				JSON.stringify(
@@ -542,20 +543,20 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
 			const base = g(vwt, "rev-parse", "HEAD");
 			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
 			// Something holds the verifier's index: git cannot check out there.
 			writeFileSync(join(g(vwt, "rev-parse", "--absolute-git-dir"), "index.lock"), "");
 			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
-			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier woken");
 			expect(g(vwt, "rev-parse", "HEAD")).toBe(base);
-			expect(wakeOf(1)).toContain(
+			expect(wakeOf(0)).toContain(
 				`Your checkout could not be moved to ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\``,
 			);
-			expect(wakeOf(1)).toContain(`it is still at ${base.slice(0, 7)}. Run git checkout --detach ${c.branch} there`);
+			expect(wakeOf(0)).toContain(`it is still at ${base.slice(0, 7)}. Run git checkout --detach ${c.branch} there`);
 			const last = mine()
-				.find((r) => r.member === "verifier" && r.turn === 1 && r.step === 0)!
+				.find((r) => r.member === "verifier" && r.turn === 0 && r.step === 0)!
 				.messages.at(-1);
 			expect(JSON.stringify(last)).not.toContain("Your checkout is now at");
 			expect(
@@ -621,6 +622,8 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
+			c.board.postSync("worker-1", { text: "@verifier standing by for my commit" });
 			await until(() => mine().some((r) => r.member === "verifier" && r.step === 6), 30_000, "verifier's last step");
 			// The same-turn handoff moved the checkout to B and said so.
 			expect(resultAt(2)).toContain("not parked");
@@ -659,8 +662,7 @@ describe("SwarmController with real Pi children", () => {
 		hook = (r) => {
 			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
 			if (r.member !== "verifier") return undefined;
-			if (r.turn === 0) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
-			if (r.turn !== 1) return { tool: "swarm_wait" };
+			if (r.turn !== 0) return { tool: "swarm_wait" };
 			switch (r.round) {
 				case 0:
 					return { tool: "read_board" };
@@ -680,12 +682,12 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
 			// A, whose test passes, lands; the verifier is woken at A.
 			a = landFile(cwd, c.branch, "test.sh", "exit 0\n");
 			c.board.postSync("worker-1", { text: `Landed ${a.slice(0, 7)}, @verifier please check` });
 			const verifier = (round: number) =>
-				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+				mine().find((r) => r.member === "verifier" && r.turn === 0 && r.round === round);
 			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
 			const batch = JSON.stringify(verifier(2)?.messages.slice(-2));
 			// The bash ran to its end at A: its test passed there and it read A's HEAD, not B's.
@@ -723,7 +725,7 @@ describe("SwarmController with real Pi children", () => {
 		hook = (r) => {
 			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
 			if (r.member !== "verifier") return undefined;
-			if (r.turn !== 1) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.turn !== 0) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
 			switch (r.round) {
 				case 0:
 					return { tool: "read_board" };
@@ -747,11 +749,11 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
 			b = landFile(cwd, c.branch, "test.sh", "exit 0\n");
 			c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
 			const verifier = (round: number) =>
-				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+				mine().find((r) => r.member === "verifier" && r.turn === 0 && r.round === round);
 			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
 			const ran = JSON.stringify(verifier(2)?.messages.at(-1));
 			expect(ran).toContain("B_TEST_PASS");
@@ -1348,6 +1350,9 @@ describe("SwarmController with real Pi children", () => {
 			await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.state === "tool", 20_000, "bash");
 			const r = (await c.finish("Verified")) as FinishRefusal;
 			expect(r.refused).toContain("@worker-1 is still working (a turn is in progress).");
+			expect(r.endTurn).toBe(true);
+			expect(r.refused).toContain("Do not post on the board");
+			expect(r.refused).not.toContain("Ask the members on the board");
 			await until(
 				() => mentions.some((e) => e.from === "system" && e.text.startsWith("Every member has ended its turn")),
 				20_000,
@@ -1489,7 +1494,9 @@ describe("SwarmController with real Pi children", () => {
 			return { ...p, members: [...p.members.slice(0, 2), worker2, ...p.members.slice(2)] };
 		};
 		const idle = (r: Parameters<Script>[0]) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
-		const everyoneParked = (c: SwarmController) => ["worker-1", "worker-2", "verifier"].every((id) => parked(c, id));
+		const everyoneParked = (c: SwarmController) =>
+			["worker-1", "worker-2"].every((id) => parked(c, id)) &&
+			c.snapshot().members.find((m) => m.id === "verifier")?.state === "waiting";
 
 		it("a worker that hands off to another worker, as its brief says, does not hold up the finish", async () => {
 			// nogit trial 1: worker-1's brief said "then @mention @worker-2", so it never posted to the
@@ -1551,7 +1558,7 @@ describe("SwarmController with real Pi children", () => {
 			let job: Call[] = [];
 			let jobs = 0;
 			hook = (r) => {
-				if (r.member === "verifier" && r.turn > 0)
+				if (r.member === "verifier")
 					return r.step === 0 ? { tool: "read_board" } : (job[r.step - 1] ?? { tool: "swarm_wait" });
 				return r.member === "coordinator" ? undefined : idle(r);
 			};
@@ -1559,8 +1566,7 @@ describe("SwarmController with real Pi children", () => {
 			/** Wake the verifier to run `calls`, then wait until it parks; returns its sign-off's result. */
 			const verify = async (calls: Call[]) => {
 				job = [...calls, sign];
-				jobs++;
-				const turn = jobs;
+				const turn = jobs++;
 				c.board.postSync("worker-2", { text: "please check", to: ["verifier"] });
 				await until(
 					() =>
@@ -1946,7 +1952,8 @@ describe("SwarmController with real Pi children", () => {
 	describe("a run that cannot go on ends instead of looping", () => {
 		// What a parked member does when woken: read the board and park again, without signing off.
 		const idle = (r: Parameters<Script>[0]) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
-		const allParked = (c: SwarmController) => parked(c, "worker-1") && parked(c, "verifier");
+		const allParked = (c: SwarmController) =>
+			parked(c, "worker-1") && c.snapshot().members.find((m) => m.id === "verifier")?.state === "waiting";
 		const results = (c: SwarmController) => JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8"));
 
 		it("the budget holds the verifier: the coordinator's next post ends the run and says why", async () => {
@@ -2167,6 +2174,137 @@ describe("SwarmController with real Pi children", () => {
 			expect(stopped.outcome).toBe("stopped");
 			expect(r.refused).toMatch(/The run ended while swarm_finish was checking it/);
 			expect(c.board.entries.some((e) => e.from === "coordinator" && e.kind === "result")).toBe(false);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("defers the verifier's Turn-0 wake until a handoff (even if a worker brief mentions @verifier), and tells an early-woken verifier no commit has landed yet", async () => {
+		const cwd = repo();
+		const basePlan = plan();
+		basePlan.members[1]!.brief = "Build reader.py and hand off to @verifier when done.";
+		const c = controller(cwd, {}, undefined, undefined, undefined, { plan: basePlan });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		hook = (r) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		try {
+			await c.start();
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 parked");
+			// Brief is on the board, but verifier stayed idle with 0 wakes and 0 unread (no Turn-0 slot burn).
+			expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(0);
+			expect(c.board.unreadFor("verifier")).toEqual([]);
+			expect(c.board.entries.some((e) => e.kind === "brief" && e.to.includes("verifier"))).toBe(true);
+			// If explicitly mentioned before any commit lands, checkoutNote tells it no commit has landed yet.
+			const base = g(cwd, "rev-parse", c.branch);
+			c.board.postSync("worker-1", { text: "@verifier checking in before commit" });
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked after explicit mention");
+			const wakeMsg = JSON.stringify(
+				mine().find((r) => r.member === "verifier" && r.turn === 0 && r.step === 0)?.messages,
+			);
+			expect(wakeMsg).toContain(`Your checkout is at ${base.slice(0, 7)}, the base commit of \`${c.branch}\``);
+			expect(wakeMsg).toContain("no worker has landed a commit yet");
+			expect(wakeMsg).not.toContain("Run the committed tests there as they are");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("gives worktree workers a fallback git identity when git has none configured", async () => {
+		const cwd = repo();
+		const emptyHome = mkdtempSync(join(tmpdir(), "swarm-no-git-ident-"));
+		const c = controller(cwd, {}, [], undefined, undefined, {
+			env: {
+				HOME: emptyHome,
+				XDG_CONFIG_HOME: emptyHome,
+				GIT_CONFIG_GLOBAL: join(emptyHome, "empty.gitconfig"),
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_AUTHOR_NAME: "",
+				GIT_AUTHOR_EMAIL: "",
+				GIT_COMMITTER_NAME: "",
+				GIT_COMMITTER_EMAIL: "",
+			},
+		});
+		// Clear repo-local user.name/user.email set by repo() so git genuinely has no identity.
+		execFileSync("git", ["config", "--unset", "user.name"], { cwd });
+		execFileSync("git", ["config", "--unset", "user.email"], { cwd });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		hook = (r) => {
+			if (r.member !== "worker-1") return undefined;
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) {
+				return {
+					tool: "bash",
+					args: { command: 'git commit --allow-empty -m "fallback ident commit" && git log -1 --format="%an <%ae>"' },
+				};
+			}
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "worker-1"), 30_000, "worker-1 committed and parked");
+			const out = JSON.stringify(
+				mine()
+					.find((r) => r.member === "worker-1" && r.step === 2)
+					?.messages.at(-1),
+			);
+			expect(out).toContain("worker-1 <worker-1@pi-swarm.local>");
+			expect(out).not.toContain("Author identity unknown");
+		} finally {
+			hook = undefined;
+			await c.stop();
+			rmSync(emptyHome, { recursive: true, force: true });
+		}
+	}, 90_000);
+
+	it("warns a worker in post_message when handing off uncommitted changes or unpushed commits", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const resultAt = (step: number) =>
+			JSON.stringify(
+				mine()
+					.find((r) => r.member === "worker-1" && r.turn === 0 && r.step === step)
+					?.messages.at(-1),
+			);
+		hook = (r) => {
+			if (r.member === "verifier") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "worker-1" || r.turn !== 0) return undefined;
+			switch (r.step) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					return { tool: "bash", args: { command: "echo dirty >> README.md" } };
+				case 2:
+					return { tool: "post_message", args: { text: "@verifier edited README", kind: "result" } };
+				case 3:
+					return { tool: "bash", args: { command: 'git add README.md && git commit -m "fix readme"' } };
+				case 4:
+					return { tool: "post_message", args: { text: "@verifier committed fix", kind: "result" } };
+				case 5:
+					return { tool: "bash", args: { command: `git push -q . HEAD:${c.branch}` } };
+				case 6:
+					return { tool: "post_message", args: { text: "@verifier pushed fix", kind: "result" } };
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "worker-1"), 45_000, "worker-1 finished steps");
+			// Step 2 (dirty tracked file): warns about uncommitted changes.
+			expect(resultAt(3)).toContain("uncommitted changes to tracked files");
+			expect(resultAt(3)).toContain(`git push . HEAD:${c.branch}`);
+			// Step 4 (committed locally, not pushed): warns about 1 unpushed commit with exact push command.
+			expect(resultAt(5)).toContain(`1 commit`);
+			expect(resultAt(5)).toContain(`not yet on \`${c.branch}\``);
+			expect(resultAt(5)).toContain(`git push . HEAD:${c.branch}`);
+			// Step 6 (pushed cleanly to team branch): no warning.
+			expect(resultAt(7)).not.toContain("Warning:");
 		} finally {
 			hook = undefined;
 			await c.stop();
