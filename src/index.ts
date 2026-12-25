@@ -77,14 +77,19 @@ interface PlanDetails {
 interface Ended {
 	totals: Usage;
 	outcome: string;
-	checkout?: { root: string; changes: string[] };
+	checkout?: { root: string; changes: string[]; restored?: string; restoreError?: string };
 }
 
 /** A warning for the user when their checkout changed during the run, or "". */
-export const checkoutWarning = (r: Ended): string =>
-	r.checkout?.changes.length
-		? `Your checkout at ${r.checkout.root} changed during the run: ${r.checkout.changes.join("; ")}. Check it with git status before you merge.`
-		: "";
+export const checkoutWarning = (r: Ended): string => {
+	const c = r.checkout;
+	if (!c?.changes.length) return "";
+	const what = `Your checkout at ${c.root} changed during the run: ${c.changes.join("; ")}.`;
+	if (c.restored) return `${what} Put back with ${c.restored}; uncommitted changes are kept.`;
+	return c.restoreError
+		? `${what} Could not put it back (${c.restoreError}): check it with git status before you merge.`
+		: `${what} Check it with git status before you merge.`;
+};
 
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {

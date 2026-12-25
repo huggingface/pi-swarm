@@ -38,6 +38,7 @@ import {
 	gitWrapper,
 	headSync,
 	repoRoot,
+	restoreCheckout,
 	setAside,
 	snapshotCommit,
 	type Worktree,
@@ -166,8 +167,17 @@ export interface RunResults {
 	/**
 	 * In a git repository, the user's checkout when the run started and ended. `changes` is empty
 	 * when nothing moved; otherwise it says what did (by a member, the coordinator or the user).
+	 * When HEAD moved (a branch switched, or a detached HEAD), `restored` is the `git switch` that
+	 * put it back, or `restoreError` is why git would not (nothing uncommitted is ever discarded).
 	 */
-	checkout?: { root: string; before: CheckoutState; after?: CheckoutState; changes: string[] };
+	checkout?: {
+		root: string;
+		before: CheckoutState;
+		after?: CheckoutState;
+		changes: string[];
+		restored?: string;
+		restoreError?: string;
+	};
 }
 
 /** Where a read-only member's checkout was moved on a wake, and what was kept from it first. */
@@ -1999,10 +2009,11 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/**
-	 * Compare the user's checkout with how the run found it. Returns a warning for the board when
-	 * it changed, or undefined. Members' git is pinned to their own worktrees, so a change here comes
-	 * from a command the guardrail could not see, from the coordinator (the user's own session) or
-	 * from the user.
+	 * Compare the user's checkout with how the run found it, and put HEAD back when it moved (a
+	 * branch switched, or a detached HEAD) and git can do so without touching anything uncommitted.
+	 * Returns a warning for the board when the checkout changed, or undefined. Members' git is
+	 * pinned to their own worktrees, so a change here comes from a command the guardrail could not
+	 * see, from the coordinator (the user's own session) or from the user.
 	 */
 	private async checkCheckout(): Promise<string | undefined> {
 		const c = this.checkout;
@@ -2012,8 +2023,18 @@ export class SwarmController implements SwarmSource {
 		c.after = after;
 		c.changes = checkoutChanges(c.before, after);
 		if (!c.changes.length) return undefined;
+		// A commit made on the branch the run started on stays: only a moved HEAD is put back.
+		const movedHead = c.before.branch !== after.branch || (!c.before.branch && c.before.head !== after.head);
+		if (movedHead) {
+			const back = await restoreCheckout(c.root, c.before);
+			if (back.restored) c.restored = back.restored;
+			else c.restoreError = back.error;
+		}
+		const what = `⚠ Your checkout at ${c.root} changed during the run: ${c.changes.join("; ")}.`;
+		if (c.restored) return `${what} Put back with ${c.restored}; uncommitted changes are kept.`;
 		const back = c.before.branch ? `git switch ${c.before.branch}` : `git switch --detach ${c.before.head ?? "HEAD"}`;
-		return `⚠ Your checkout at ${c.root} changed during the run: ${c.changes.join("; ")}. Check it with git status before you merge (${back} returns HEAD to where it was).`;
+		const why = c.restoreError ? `Could not put it back (${c.restoreError}). ` : "";
+		return `${what} ${why}Check it with git status before you merge (${back} returns HEAD to where it was).`;
 	}
 
 	private writeMembers(): void {

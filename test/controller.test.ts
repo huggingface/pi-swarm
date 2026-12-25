@@ -765,7 +765,7 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
-	it("warns at the end of a run when the user's checkout changed", async () => {
+	it("warns at the end of a run when the user's checkout changed, and puts a moved HEAD back", async () => {
 		const cwd = repo();
 		const c = controller(cwd);
 		const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
@@ -780,10 +780,42 @@ describe("SwarmController with real Pi children", () => {
 			"new or changed: test_wordcount.py",
 		]);
 		expect(results.checkout?.before).toMatchObject({ branch: "main", head, status: "", files: {} });
+		// HEAD is back where the run found it, and the uncommitted file is still there.
+		expect(results.checkout?.restored).toBe("git switch main");
+		expect(results.checkout?.restoreError).toBeUndefined();
+		expect(g("symbolic-ref", "--short", "HEAD")).toBe("main");
+		expect(g("rev-parse", "HEAD")).toBe(head);
+		expect(readFileSync(join(cwd, "test_wordcount.py"), "utf8")).toBe("x\n");
 		const warning = c.board.entries.at(-1)!;
 		expect(warning.kind).toBe("system");
-		expect(warning.text).toMatch(
-			/^⚠ Your checkout at .* changed during the run: HEAD moved from branch main to branch temp-main; new or changed: test_wordcount.py\. .*git switch main/,
+		expect(warning.text).toBe(
+			`⚠ Your checkout at ${cwd} changed during the run: HEAD moved from branch main to branch temp-main; new or changed: test_wordcount.py. Put back with git switch main; uncommitted changes are kept.`,
+		);
+	}, 90_000);
+
+	it("leaves a moved checkout alone when putting it back would overwrite uncommitted work", async () => {
+		const cwd = repo();
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+		writeFileSync(join(cwd, "README.md"), "second\n");
+		g("commit", "-qam", "second");
+		const c = controller(cwd);
+		await c.start();
+		// An older commit, then an edit to a file that main has changed since: git refuses to switch.
+		g("checkout", "-q", "HEAD~1");
+		writeFileSync(join(cwd, "README.md"), "my edit\n");
+		const results = await c.stop();
+		expect(results.checkout?.changes.join("; ")).toContain("HEAD moved from branch main");
+		expect(results.checkout?.restored).toBeUndefined();
+		expect(results.checkout?.restoreError).toMatch(/local changes|would be overwritten/i);
+		// Nothing was discarded: the checkout is where it was left, with the edit.
+		expect(g("rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
+		expect(readFileSync(join(cwd, "README.md"), "utf8")).toBe("my edit\n");
+		const warning = c.board.entries.at(-1)!.text;
+		expect(warning).toMatch(
+			/^⚠ Your checkout at .* changed during the run: HEAD moved from branch main to a detached HEAD/,
+		);
+		expect(warning).toContain(
+			"Could not put it back (Your local changes to the following files would be overwritten by checkout). Check it with git status before you merge (git switch main returns HEAD to where it was).",
 		);
 	}, 90_000);
 

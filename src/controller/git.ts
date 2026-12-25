@@ -259,6 +259,49 @@ export async function checkoutState(root: string, ignore?: string): Promise<Chec
 
 const short = (sha: string | undefined) => (sha ? sha.slice(0, 7) : "no commit");
 
+/**
+ * Put the user's checkout back where the run found it, when HEAD moved (a branch switched, or a
+ * detached HEAD). Plain `git switch` only: it refuses rather than overwrite anything uncommitted,
+ * so none of the user's work is ever discarded, and it never moves a branch. A branch that no
+ * longer exists is not swapped for a detached HEAD behind the user's back: that is only done when
+ * the branch is gone, and then the commit it was at is checked out. Returns the command that
+ * restored it, or git's reason for refusing.
+ */
+export async function restoreCheckout(
+	root: string,
+	before: CheckoutState,
+): Promise<{ restored?: string; error?: string }> {
+	const why = (err: unknown) => {
+		const stderr = (err as { stderr?: unknown }).stderr;
+		const text = stderr === undefined ? (err instanceof Error ? err.message : String(err)) : String(stderr);
+		const line = text.split("\n").find(Boolean)?.trim() ?? "git refused";
+		// Git's own words, without its `error:` prefix and the colon it opens the list of files with.
+		return line.replace(/^(?:error|fatal): /, "").replace(/:$/, "") || "git refused";
+	};
+	const attempt = async (...args: string[]) => {
+		try {
+			await git(root, "switch", ...args);
+			return undefined;
+		} catch (err) {
+			return why(err);
+		}
+	};
+	if (!before.branch) {
+		if (!before.head) return { error: "the checkout had no commit to return to" };
+		const error = await attempt("--detach", before.head);
+		return error ? { error } : { restored: `git switch --detach ${short(before.head)}` };
+	}
+	const error = await attempt("--no-guess", before.branch);
+	if (!error) return { restored: `git switch ${before.branch}` };
+	const exists = await git(root, "rev-parse", "--verify", "-q", `refs/heads/${before.branch}`).then(
+		() => true,
+		() => false,
+	);
+	if (exists || !before.head) return { error };
+	const detached = await attempt("--detach", before.head);
+	return detached ? { error: detached } : { restored: `git switch --detach ${short(before.head)}` };
+}
+
 /** A few paths: the first five, then how many more. */
 const list = (ps: string[]) => `${ps.slice(0, 5).join(", ")}${ps.length > 5 ? ` and ${ps.length - 5} more` : ""}`;
 
