@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } from "@earendil-works/pi-tui";
@@ -43,6 +43,8 @@ function fakeFactory(
 		endOnItsOwn?: () => void;
 		leftMs?: number;
 		refusal?: { refused: string; endTurn?: boolean };
+		/** Why starting the run fails, as the controller does when it cannot set the members up. */
+		startError?: string;
 		/** SWARM.md's wake: coordinator, as the controller renders it; unset, the fake has none. */
 		wake?: string;
 	} = {},
@@ -58,6 +60,7 @@ function fakeFactory(
 			snapshot: () => f.snapshot()!,
 			subscribe: (l) => f.subscribe(l),
 			start: async () => {
+				if (seen.startError) throw new Error(seen.startError);
 				log.push(`start ${opts.plan.id}`);
 				f.setScene("running", { plan: opts.plan });
 			},
@@ -132,7 +135,8 @@ function renderTool(t: Tool, args: unknown, r: ToolResult | undefined, isPartial
 }
 
 // A recording stand-in for Pi's ExtensionAPI and context: enough to drive commands and tools.
-function fakePi() {
+/** `headless` is a session with no dialog-capable UI (`pi -p`); `policy` is the project's .pi/swarm.json. */
+function fakePi(opts: { headless?: boolean; policy?: Record<string, unknown> } = {}) {
 	const log: string[] = [];
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const shortcuts = new Map<string, unknown>();
@@ -140,7 +144,7 @@ function fakePi() {
 	const renderFns = new Map<string, Renderer>();
 	const tools = new Map<string, Tool>();
 	let activeTools = ["read", "bash"];
-	const handlers = new Map<string, (e: unknown, ctx: unknown) => void>();
+	const handlers = new Map<string, (e: unknown, ctx: unknown) => unknown>();
 	const messages: Message[] = [];
 	const held: Message[] = [];
 	let toolRunning = false;
@@ -190,6 +194,10 @@ function fakePi() {
 	let selectAnswer = (choices: string[]) => choices[0];
 	// A git repository with a commit, as /swarm needs (see the tests for the cases without one).
 	const cwd = mkdtempSync(join(tmpdir(), "swarm-ext-"));
+	if (opts.policy) {
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify(opts.policy));
+	}
 	execFileSync("git", ["init", "-q"], { cwd });
 	execFileSync(
 		"git",
@@ -199,7 +207,7 @@ function fakePi() {
 		},
 	);
 	const ctx = {
-		hasUI: true,
+		hasUI: !opts.headless,
 		cwd,
 		sessionManager: { getEntries: () => session },
 		model: {
@@ -1009,4 +1017,151 @@ describe("swarm workspaces with and without git", () => {
 			expect(f.selects[0]?.includes("Use one shared checkout instead of worktrees")).toBe(!make);
 		});
 	}
+});
+
+describe("headless runs (autoStart)", () => {
+	/** Runs `fn` with stderr captured; restores the exit code it set, and reports both. */
+	const captured = async (fn: () => Promise<void>) => {
+		const written: string[] = [];
+		const write = process.stderr.write;
+		const exit = process.exitCode;
+		let exitCode: typeof process.exitCode;
+		process.stderr.write = ((chunk: unknown) => {
+			written.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write;
+		try {
+			await fn();
+			exitCode = process.exitCode;
+		} finally {
+			process.stderr.write = write;
+			process.exitCode = exit;
+		}
+		return { written: written.join(""), exitCode };
+	};
+	type Fake = ReturnType<typeof fakePi>;
+	const input = (f: Fake, text: string) =>
+		Promise.resolve(f.handlers.get("input")?.({ type: "input", text, source: "interactive" }, f.ctx));
+	const settle = (f: Fake) =>
+		Promise.resolve(f.handlers.get("agent_before_settle")?.({ type: "agent_before_settle", continue: false }, f.ctx));
+
+	it("the first prompt becomes the plan, and swarm_plan starts the swarm without a dialog", async () => {
+		const f = fakePi({ headless: true, policy: { autoStart: true } });
+		expect(f.active()).toContain("swarm_plan");
+		const { written, exitCode } = await captured(async () => {
+			const r = (await input(f, "Add mul and sub")) as { action: string; text: string };
+			expect(r.action).toBe("transform");
+			expect(r.text).toContain("Plan a swarm for this goal: Add mul and sub");
+			expect(r.text).toContain("swarm_plan");
+			// Only the first prompt is taken: later ones are the user's own.
+			expect(await input(f, "and div too")).toBeUndefined();
+			const started = await f.swarmPlan();
+			expect(f.selects).toEqual([]);
+			expect(f.card()).toContain("Build gguf-peek");
+			expect(f.log).toContain("start gguf-peek");
+			// The card is in the tool result, since there is no dialog to draw it in.
+			expect(started.content[0]?.text).toContain("swarm_plan gguf-peek");
+			expect(started.content[0]?.text).toContain("Started swarm gguf-peek");
+		});
+		expect(written).toContain("pi-swarm: started swarm gguf-peek (gguf-peek-run)");
+		expect(exitCode).toBeUndefined();
+	});
+
+	it("with a UI, autoStart skips the dialog and leaves prompts alone", async () => {
+		const f = fakePi({ policy: { autoStart: true } });
+		expect(f.active()).not.toContain("swarm_plan");
+		expect(await input(f, "Add mul")).toBeUndefined();
+		const r = await f.swarmPlan();
+		expect(f.selects).toEqual([]);
+		expect(f.card()).toContain("Build gguf-peek");
+		expect(f.log).toContain("start gguf-peek");
+		expect(r.content[0]?.text).toMatch(/^Started swarm gguf-peek/);
+	});
+
+	it("without autoStart, swarm_plan says on stderr why it cannot start, and exits non-zero", async () => {
+		const f = fakePi({ headless: true });
+		const { written, exitCode } = await captured(async () => {
+			const r = (await f.swarmPlan()) as { isError?: boolean; terminate?: boolean };
+			expect(r.isError).toBe(true);
+			expect(r.terminate).toBe(true);
+			expect(f.log).not.toContain("start gguf-peek");
+		});
+		expect(written).toContain("pi-swarm: swarm_plan needs the interactive UI");
+		expect(written).toContain('"autoStart": true');
+		expect(exitCode).toBe(1);
+	});
+
+	it("a swarm that cannot start says why on stderr, and exits non-zero", async () => {
+		const f = fakePi({ headless: true, policy: { autoStart: true } });
+		f.seen.startError = "Worktrees need a git repository";
+		const { written, exitCode } = await captured(async () => {
+			await input(f, "Add mul");
+			const r = await f.swarmPlan();
+			expect(r.content[0]?.text).toContain("The swarm did not start: Worktrees need a git repository");
+		});
+		expect(written).toContain("pi-swarm: The swarm did not start: Worktrees need a git repository");
+		expect(exitCode).toBe(1);
+	});
+
+	it("a turn that never calls swarm_plan fails loudly, with no nudge to send", async () => {
+		const f = fakePi({ headless: true, policy: { autoStart: true } });
+		const { written, exitCode } = await captured(async () => {
+			await input(f, "Add mul");
+			f.handlers.get("agent_settled")?.({ type: "agent_settled", aborted: false }, f.ctx);
+		});
+		expect(written).toContain("pi-swarm: The model did not propose a plan (no swarm_plan call)");
+		expect(written).toContain("Add mul");
+		expect(exitCode).toBe(1);
+		expect(f.userMessages).toEqual([]);
+	});
+
+	it("holds the turn while the swarm runs, goes on with its posts, and reports a run that ends", async () => {
+		const f = fakePi({ headless: true, policy: { autoStart: true } });
+		await captured(async () => {
+			await input(f, "Add mul");
+			await f.swarmPlan();
+		});
+		const post = {
+			seq: 1,
+			ts: 0,
+			from: "worker-1",
+			to: ["coordinator"],
+			kind: "message",
+			text: "mul done",
+		} as BoardEntry;
+		const first = settle(f);
+		// The session's turn is over as far as the controller is concerned: it may hand posts over.
+		expect(f.log.filter((l) => l === "busy false")).toHaveLength(2);
+		const raced = await Promise.race([
+			first.then(() => "settled"),
+			new Promise((r) => setTimeout(() => r("held"), 20)),
+		]);
+		expect(raced).toBe("held");
+		f.seen.opts?.onCoordinatorMention?.([post], { triggerTurn: true });
+		// The posts are queued as follow-ups, which continue the turn on their own.
+		expect(await first).toBeUndefined();
+		expect(f.messages.at(-1)?.customType).toBe("swarm");
+		expect(f.messages.at(-1)?.content).toContain("mul done");
+		// A run that ends by itself gets one more turn, to report what happened.
+		const second = settle(f);
+		const { written } = await captured(async () => {
+			f.seen.endOnItsOwn!();
+			expect(await second).toEqual({ continue: true });
+		});
+		expect(written).toContain("pi-swarm: the run ended by itself (stopped)");
+		expect(f.messages.at(-1)?.content).toContain("The swarm has ended (stopped) without swarm_finish");
+	});
+
+	it("lets the turn settle when the session is aborted while it waits", async () => {
+		const f = fakePi({ headless: true, policy: { autoStart: true } });
+		await captured(async () => {
+			await input(f, "Add mul");
+			await f.swarmPlan();
+		});
+		const abort = new AbortController();
+		(f.ctx as { signal?: AbortSignal }).signal = abort.signal;
+		const waiting = settle(f);
+		abort.abort();
+		expect(await waiting).toBeUndefined();
+	});
 });

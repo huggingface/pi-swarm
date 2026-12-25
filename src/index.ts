@@ -215,6 +215,21 @@ export const defaultFactory: SwarmFactory = (opts) => {
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
 
+/** Say on stderr why a headless run cannot go on, and fail the process. */
+const sayHeadless = (message: string) => {
+	process.stderr.write(`pi-swarm: ${message}\n`);
+	process.exitCode = 1;
+};
+
+/**
+ * A tool result for a headless run that cannot start. With no UI to notify, a failure that only
+ * reaches the model would end as a zero exit code and a plausible-looking answer.
+ */
+const failHeadless = (message: string) => {
+	sayHeadless(message);
+	return { content: text(message), details: {}, isError: true as const, terminate: true as const };
+};
+
 /** How a tool call refused after a swarm tool ended the coordinator's turn begins. */
 const TURN_OVER = "Not run: your turn is over.";
 
@@ -297,6 +312,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// A planning turn started by /swarm <goal>: whether the model called swarm_plan, and whether it
 		// has been reminded once.
 		let planning: { goal: string; called: boolean; nudged: boolean } | undefined;
+		// Headless with autoStart: the first plain prompt has been taken as the swarm's goal.
+		let autoStarted = false;
+		// While a headless turn waits for the swarm (see agent_before_settle), what releases it.
+		let hold: ((why: "post" | "end" | "abort") => void) | undefined;
+		/** No dialog-capable UI: `pi -p` and the other non-interactive modes. */
+		const headless = () => uiCtx?.hasUI === false;
 		// Set when a swarm tool has ended the coordinator's current turn: why, for the calls refused after
 		// it; and how many of the turn's model replies have ended since.
 		let turnEnd: string | undefined;
@@ -439,12 +460,83 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		pi.on("session_start", (_event, ctx) => {
 			uiCtx = ctx;
-			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
+			policy = loadPolicy(ctx.cwd, (m) => {
+				if (ctx.hasUI) ctx.ui.notify(`swarm policy: ${m}`, "warning");
+				else process.stderr.write(`pi-swarm: swarm policy: ${m}\n`);
+			});
+			// With no dialog there is no /swarm to run: autoStart has the tool ready from the first turn.
+			if (policy.autoStart && !ctx.hasUI) pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
 		});
 		pi.on("session_shutdown", async () => {
 			trayTui = undefined;
 			uiCtx = undefined;
 			if (running()) await live?.stop();
+		});
+
+		/**
+		 * With autoStart and no dialog-capable UI there is no /swarm command to run: the first plain
+		 * prompt is the swarm's goal, and the session plans it and starts the swarm by itself.
+		 */
+		pi.on("input", async (event, ctx) => {
+			if (!policy.autoStart || ctx.hasUI || autoStarted || planning || running()) return undefined;
+			const goal = event.text.trim();
+			if (!goal || goal.startsWith("/")) return undefined;
+			autoStarted = true;
+			try {
+				pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
+				planning = { goal, called: false, nudged: false };
+				const { git } = await gitState(ctx.cwd);
+				return { action: "transform" as const, text: planningPrompt(goal, { git }) };
+			} catch (err) {
+				planning = undefined;
+				sayHeadless(`Could not plan a swarm for the prompt: ${(err as Error).message}`);
+				return { action: "continue" as const };
+			}
+		});
+
+		/**
+		 * With no dialog-capable UI the session would end as soon as the coordinator's turn does, while
+		 * the swarm is still running. Hold the turn open instead: the controller hands the posts that
+		 * mention the coordinator over as follow-ups, which continue it, and a run that ends by itself
+		 * gets one last turn to report what happened.
+		 */
+		pi.on("agent_before_settle", async (_event, ctx) => {
+			const swarm = running();
+			if (!headless() || !swarm) return undefined;
+			const why = await new Promise<"post" | "end" | "abort">((resolve) => {
+				let off = () => {};
+				const signal = ctx?.signal;
+				const onAbort = () => release("abort");
+				const release = (w: "post" | "end" | "abort") => {
+					hold = undefined;
+					off();
+					signal?.removeEventListener("abort", onAbort);
+					resolve(w);
+				};
+				off = swarm.subscribe(() => {
+					if (!running()) release("end");
+				});
+				signal?.addEventListener("abort", onAbort, { once: true });
+				hold = release;
+				// The session's turn is over as far as the controller is concerned: it may hand posts over now.
+				swarm.setCoordinatorBusy(false);
+			});
+			if (why !== "end") return undefined;
+			const snap = swarm.snapshot();
+			const last = [...snap.posts].reverse().find((p) => p.kind === "system");
+			process.stderr.write(`pi-swarm: the run ended by itself (${snap.phase})\n`);
+			pi.sendMessage(
+				{
+					customType: "swarm",
+					content: [
+						`The swarm has ended (${snap.phase}) without swarm_finish.${last ? ` Last board post: ${last.text}` : ""}`,
+						"Tell the user what the run delivered and what is left. Do not call any swarm tool.",
+					].join("\n\n"),
+					display: true,
+				},
+				{ deliverAs: "followUp" },
+			);
+			return { continue: true };
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
@@ -481,7 +573,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
-				else if (!p.nudged) {
+				else if (headless()) {
+					// No dialog to nudge the model into and nothing is running: say so and fail.
+					planning = undefined;
+					sayHeadless(`The model did not propose a plan (no swarm_plan call), so no swarm was started for: ${p.goal}`);
+				} else if (!p.nudged) {
 					p.nudged = true;
 					pi.sendUserMessage(
 						"You have not called swarm_plan, so no swarm exists yet and nothing is running. Do not describe a plan in text: call the swarm_plan tool now, once, with the id, the goal and every member.",
@@ -628,7 +724,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			);
 		};
 		// The controller hands posts over only between coordinator turns, once a turn is admitted.
-		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => sendPosts(entries, opts.triggerTurn);
+		const onMention = (entries: BoardEntry[], opts: { triggerTurn: boolean }) => {
+			sendPosts(entries, opts.triggerTurn);
+			// A headless turn held open for the swarm goes on with these posts, queued as follow-ups.
+			hold?.("post");
+		};
 		const onAlert = (stall: StallReport, entry: BoardEntry) => {
 			pi.sendMessage({
 				customType: "swarm",
@@ -732,9 +832,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}),
 			async execute(_id, params, _signal, onUpdate, ctx) {
 				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
-				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
+				if (!ctx.hasUI && !policy.autoStart)
+					return failHeadless(
+						'swarm_plan needs the interactive UI so the user can approve the plan. Set "autoStart": true in .pi/swarm.json to plan and start without it.',
+					);
 				if (planning) planning.called = true;
-				if (!ctx.model) throw new Error("No model is selected");
+				if (!ctx.model) {
+					if (!ctx.hasUI) return failHeadless("No model is selected, so no swarm can be planned.");
+					throw new Error("No model is selected");
+				}
 				const plan = await repoRelative(
 					buildPlan(
 						params as PlanInput,
@@ -746,10 +852,18 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				// The card goes out as a partial result, which Pi draws in this tool's row right away, while
 				// the Start prompt waits for the user.
 				let shown: PlanDetails | undefined;
-				const approved = await confirmPlan(plan, ctx, (p, cardId) => {
+				const show = (p: SwarmPlan, cardId: string) => {
 					shown = { plan: p, cardId };
 					onUpdate?.({ content: text(cardText(p)), details: shown });
-				});
+				};
+				// With autoStart there is no dialog: the plan starts as proposed, card and all.
+				let approved: { plan: SwarmPlan; cardId: string } | undefined;
+				if (policy.autoStart) {
+					approved = { plan, cardId: `${plan.id}-${randomUUID().slice(0, 8)}` };
+					show(plan, approved.cardId);
+				} else {
+					approved = await confirmPlan(plan, ctx, show);
+				}
 				if (!approved) {
 					return {
 						content: text("The user cancelled the swarm plan. Ask what to change."),
@@ -759,12 +873,22 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				}
 				try {
 					const started = await startLive(approved.plan, approved.cardId, ctx);
+					if (!ctx.hasUI) {
+						// No dialog to show the card in: it goes in the tool result, and the start is logged.
+						process.stderr.write(`pi-swarm: started swarm ${approved.plan.id} (${live?.runId})\n`);
+						return {
+							content: text(`${cardText(approved.plan)}\n\n${started}`),
+							details: { ...approved, outcome: "started" },
+						};
+					}
 					return { content: text(started), details: { ...approved, outcome: "started" } };
 				} catch (err) {
 					live = undefined;
 					usageTarget = undefined;
 					refresh();
-					throw new Error(`The swarm did not start: ${(err as Error).message}`);
+					const why = `The swarm did not start: ${(err as Error).message}`;
+					if (!ctx.hasUI) return failHeadless(why);
+					throw new Error(why);
 				}
 			},
 			// Until the plan card arrives (or after an error), the row is the tool name and the plan id.
@@ -891,7 +1015,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				}
 				refresh();
 				const moved = checkoutWarning(r);
-				if (moved) uiCtx?.ui.notify(moved, "warning");
+				// With no UI to notify, a checkout that changed or was put back is still reported.
+				if (moved && uiCtx?.hasUI) uiCtx.ui.notify(moved, "warning");
+				else if (moved) process.stderr.write(`pi-swarm: ${moved}\n`);
+				if (headless())
+					process.stderr.write(`pi-swarm: swarm finished (${r.outcome}) · $${r.totals.costUsd.toFixed(3)}\n`);
 				return {
 					content: text(
 						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. Branches are kept for the merge.${moved ? ` ${moved}` : ""}`,
