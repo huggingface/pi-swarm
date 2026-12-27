@@ -843,6 +843,41 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 60_000);
 
+	it("charges completed replies before a worker's post can wake the coordinator", async () => {
+		const p = plan();
+		p.members = p.members.filter((m) => m.role !== "verifier");
+		// Two reserves fit ($0.01024), but not after two $0.00025 replies. Once the worker
+		// settles, only the coordinator needs a reserve and the queued mention can go through.
+		const wakes: { spent: number; parked: boolean }[] = [];
+		const c = controller(
+			repo(),
+			{ budgetUsd: 0.0105 },
+			[],
+			() => {
+				wakes.push({ spent: c.spent(), parked: parked(c, "worker-1") });
+			},
+			undefined,
+			{ plan: p },
+		);
+		hook = (r) => {
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.step === 1) return { tool: "post_message", args: { text: "@coordinator ready" } };
+			return { text: "Done." };
+		};
+		try {
+			await c.start();
+			await until(() => wakes.length > 0, 20_000, "deferred coordinator wake");
+			expect(wakes).toHaveLength(1);
+			expect(wakes[0]!.parked).toBe(true);
+			// Session stats include all three replies, not three more on top of the live usage.
+			expect(wakes[0]!.spent).toBeCloseTo(0.00075, 8);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")!.usage.output).toBe(300);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 60_000);
+
 	it("coordinator wakes wait for a free turn and respect the budget", async () => {
 		// Budget: a mention of the coordinator is held like any other wake.
 		const held: BoardEntry[] = [];

@@ -13,10 +13,12 @@ import type { SwarmSource } from "../source.ts";
 import {
 	addUsage,
 	type BoardEntry,
+	fromPiUsage,
 	fullModelId,
 	type MemberId,
 	type MemberState,
 	type MemberView,
+	type PiUsage,
 	type PlanMember,
 	type StallReport,
 	type SwarmPlan,
@@ -110,6 +112,7 @@ interface Member {
 	stopping: boolean;
 	usage: Usage;
 	baseUsage: Usage;
+	turnStartCost: number;
 	contextTokens: number;
 	wakes: number;
 	turns: number;
@@ -763,6 +766,7 @@ export class SwarmController implements SwarmSource {
 					stopping: false,
 					usage: ZERO,
 					baseUsage: ZERO,
+					turnStartCost: 0,
 					contextTokens: 0,
 					wakes: 0,
 					turns: 0,
@@ -1514,6 +1518,7 @@ export class SwarmController implements SwarmSource {
 
 	private async startTurn(m: Member): Promise<void> {
 		m.turnActive = true;
+		m.turnStartCost = m.usage.costUsd;
 		m.wakes++;
 		m.turns++;
 		m.state = "working";
@@ -1560,8 +1565,12 @@ export class SwarmController implements SwarmSource {
 				break;
 			case "message_end": {
 				const msg = e.message as
-					| { role?: string; content?: unknown; stopReason?: string; errorMessage?: string }
+					| { role?: string; content?: unknown; stopReason?: string; errorMessage?: string; usage?: PiUsage }
 					| undefined;
+				// A tool call can wake another member before this turn settles.
+				if (msg?.usage && (msg.role === "assistant" || msg.role === "toolResult")) {
+					m.usage = addUsage(m.usage, fromPiUsage(msg.usage));
+				}
 				if (msg?.role === "assistant" && msg.stopReason === "error") {
 					m.lastError = msg.errorMessage ?? "model error";
 				}
@@ -1587,12 +1596,18 @@ export class SwarmController implements SwarmSource {
 		m.state = m.stopping ? "stopped" : "waiting";
 		if (aborted && !m.stopping) m.activity = "aborted";
 		else if (!m.activity.startsWith("parked")) m.activity = "parked";
+		const turn = m.turns;
+		const generation = m.generation;
+		this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - m.turnStartCost);
 		try {
 			const s = await m.child!.stats();
-			const before = m.usage.costUsd;
-			m.usage = addUsage(m.baseUsage, { ...s.tokens, costUsd: s.cost });
-			this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - before);
-			m.contextTokens = s.contextUsage?.tokens ?? m.contextTokens;
+			// Don't overwrite a newer turn's live usage with a late stats response.
+			if (m.generation === generation && m.turns === turn) {
+				// Session totals already include the live deltas. Only earlier sessions are additive.
+				m.usage = addUsage(m.baseUsage, { ...s.tokens, costUsd: s.cost });
+				this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - m.turnStartCost);
+				m.contextTokens = s.contextUsage?.tokens ?? m.contextTokens;
+			}
 		} catch {
 			// The child may be exiting; keep the last numbers.
 		}
