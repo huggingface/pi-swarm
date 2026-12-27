@@ -151,7 +151,8 @@ export class LocalBoard implements BoardBackend {
 
 	readSync(since: number, reader?: MemberId, limit = 50): BoardPage {
 		const entries = this.entries.filter((e) => e.seq > since).slice(0, limit);
-		const last = entries.at(-1)?.seq ?? since;
+		// A read past the end must not mark future mentions as read.
+		const last = entries.at(-1)?.seq ?? Math.min(since, this.last);
 		if (reader) this.markRead(reader, last);
 		return { entries, last };
 	}

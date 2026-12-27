@@ -67,6 +67,24 @@ describe("LocalBoard", () => {
 		expect(board.unreadFor("worker-1")).toEqual([]);
 	});
 
+	it("keeps the first mention unread after a worker reads past an empty board", () => {
+		const board = new LocalBoard(tmp(), ROSTER);
+		const page = board.readSync(100, "worker-1");
+		const brief = board.postSync("coordinator", { text: "@worker-1 start here" });
+		expect(board.unreadFor("worker-1")).toEqual([brief.seq]);
+		expect(board.readSync(page.last).entries).toEqual([brief]);
+	});
+
+	it("keeps the next coordinator mention visible after a read past the last post", () => {
+		const board = new LocalBoard(tmp(), ROSTER);
+		board.postSync("worker-1", { text: "working" });
+		board.readSync(0, "coordinator");
+		const page = board.readSync(100, "coordinator");
+		const result = board.postSync("worker-1", { text: "@coordinator ready" });
+		expect(board.unreadFor("coordinator")).toEqual([result.seq]);
+		expect(board.readSync(page.last).entries).toEqual([result]);
+	});
+
 	it("keeps a mention unread when the member posts without reading it", () => {
 		const board = new LocalBoard(tmp(), ROSTER);
 		board.postSync("coordinator", { to: ["worker-1"], text: "brief" });
