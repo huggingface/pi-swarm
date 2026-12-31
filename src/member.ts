@@ -18,6 +18,8 @@ export { landsAt, toolPath };
 export const ENV = {
 	socket: "PI_SWARM_SOCKET",
 	member: "PI_SWARM_MEMBER",
+	/** The coordinator's session id, for per-session request headers. */
+	parentSession: "PI_SWARM_PARENT_SESSION",
 	/** JSON file of SWARM.md tool texts, written by the controller. */
 	tools: "PI_SWARM_TOOLS",
 	/** The member's private scratch folder, the one place besides its workspace it may write. */
