@@ -124,7 +124,14 @@ export interface LiveSwarm extends SwarmSource {
 export type SwarmFactory = (
 	opts: Pick<
 		ControllerOptions,
-		"cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice" | "coordinatorUsage"
+		| "cwd"
+		| "plan"
+		| "policy"
+		| "onCoordinatorMention"
+		| "onAlert"
+		| "onNotice"
+		| "coordinatorUsage"
+		| "coordinatorSessionId"
 	>,
 ) => LiveSwarm;
 
@@ -671,6 +678,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
 				coordinatorUsage: () => addUsage(sessionUsage(ctx.sessionManager.getEntries()), runBase, -1),
+				coordinatorSessionId: ctx.sessionManager.getSessionId?.(),
 			});
 			fixture.clear();
 			live = swarm;

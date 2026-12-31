@@ -54,6 +54,8 @@ export interface ControllerOptions {
 	 * the sum of the responses passed to recordCoordinatorUsage.
 	 */
 	coordinatorUsage?: () => Usage;
+	/** The coordinator's Pi session id, passed to members as PI_SWARM_PARENT_SESSION. */
+	coordinatorSessionId?: string;
 	/** How to run Pi: the executable and leading arguments (e.g. node and Pi's cli.js), or one per member. */
 	pi: PiCommand | ((member: PlanMember) => PiCommand);
 	/** Path to src/member.ts, loaded into every child. */
@@ -887,6 +889,7 @@ export class SwarmController implements SwarmSource {
 				...this.opts.env,
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
+				...(this.opts.coordinatorSessionId ? { PI_SWARM_PARENT_SESSION: this.opts.coordinatorSessionId } : {}),
 				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
 				// A private temp folder: the member may write there and nowhere else outside its workspace.
 				PI_SWARM_SCRATCH: scratch,

@@ -201,7 +201,7 @@ function fakePi() {
 	const ctx = {
 		hasUI: true,
 		cwd,
-		sessionManager: { getEntries: () => session },
+		sessionManager: { getEntries: () => session, getSessionId: () => "coordinator-session" },
 		model: {
 			id: "Qwen/Qwen3.8-27B:wafer",
 			provider: "huggingface",
@@ -334,6 +334,7 @@ describe("extension wiring", () => {
 		expect(f.card()).toContain("Qwen/Qwen3.8-27B:wafer");
 		expect(f.selects[0]?.[0]).toMatch(/^Start/);
 		expect(f.log).toContain("start gguf-peek");
+		expect(f.seen.opts?.coordinatorSessionId).toBe("coordinator-session");
 		expect(r.content[0]?.text).toMatch(/Started swarm gguf-peek/);
 		// The coordinator is told the run is not done yet, so it ends its turn instead of finishing.
 		expect(r.content[0]?.text).toContain(
